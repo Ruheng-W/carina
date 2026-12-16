@@ -2,6 +2,7 @@
 
 **Zero-tuning, haplotype-resolved *de novo* genome assembly unifying short reads, PacBio HiFi, Oxford Nanopore (ONT), and unlabeled hybrid mixtures under one C++20/OpenMP core.**
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 CARINA eliminates user-facing platform flags (`--hifi`, `--ont`, `--illumina`), manual k-mer schedules, and manual ploidy/coverage CLI arguments. Given raw FASTQ/FASTA input (plain or `.gz`, single-end or paired-end), it infers read length/error regimes, physical-strand overdispersion, local allelic multiplicity ($K_{\text{loc}} \in \{1,\dots,6\}$), and coverage scale directly from the data.
