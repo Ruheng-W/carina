@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "CARINA: Zero-tuning, haplotype-resolved de novo genome assembly"
+message: "If you use CARINA in your research, please cite this software."
+type: software
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+license: MIT
+version: 0.2.0
+date-released: "2026-12-15"
+repository-code: "https://github.com/openevidence/carina"
+keywords:
+  - genome assembly
+  - haplotype phasing
+  - de novo assembly
+  - long reads
+  - short reads
+  - polyploid

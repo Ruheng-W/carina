@@ -1,0 +1,213 @@
+"""Python interface and native C++20/OpenMP driver for CARINA."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+@dataclass
+class AssemblyResult:
+    """Structured output of a CARINA de novo genome assembly run."""
+
+    fasta_path: Path
+    gfa_path: Path | None
+    stats_path: Path | None
+    n_contigs: int
+    total_bp: int
+    n50: int
+    n_circular: int
+    regimes_detected: int
+    mode: str
+    elapsed_s: float
+    stats: dict[str, Any] = field(default_factory=dict)
+
+
+def _pkg_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def find_or_build_core(force_rebuild: bool = False) -> Path:
+    """Locate the compiled `carina_core` C++20/OpenMP binary, compiling on demand if needed."""
+    env_bin = os.environ.get("CARINA_CORE_BIN")
+    if env_bin and not force_rebuild and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return Path(env_bin)
+
+    bundled = _pkg_dir() / "_bin" / "carina_core"
+    if bundled.is_file() and os.access(bundled, os.X_OK) and not force_rebuild:
+        return bundled
+
+    cache_bin = Path(os.environ.get("CARINA_CACHE_DIR", Path.home() / ".cache" / "carina")) / "carina_core"
+    if cache_bin.is_file() and os.access(cache_bin, os.X_OK) and not force_rebuild:
+        return cache_bin
+
+    # Compile from bundled C++20 source
+    src_main = _pkg_dir() / "cpp" / "src" / "main.cpp"
+    inc_dir = _pkg_dir() / "cpp" / "include"
+    if not src_main.is_file():
+        raise FileNotFoundError(f"CARINA C++ source not found at {src_main}")
+
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        raise RuntimeError("No C++20 compiler (g++ or clang++) found to build carina_core.")
+
+    target = bundled if os.access(bundled.parent if bundled.parent.exists() else _pkg_dir(), os.W_OK) else cache_bin
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = target.with_suffix(f".{os.getpid()}.tmp")
+
+    cmd = [cxx, "-O3", "-std=c++20", "-fopenmp", f"-I{inc_dir}"]
+    prefix = Path(sys.prefix)
+    if (prefix / "include" / "zlib.h").is_file():
+        cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]
+    cmd += [str(src_main), "-o", str(tmp_out), "-lz"]
+    subprocess.run(cmd, check=True)
+    tmp_out.replace(target)
+    return target
+
+
+def _fasta_stats(fasta_path: Path) -> tuple[int, int, int]:
+    lens: list[int] = []
+    cur = 0
+    if not fasta_path.is_file() or fasta_path.stat().st_size == 0:
+        return 0, 0, 0
+    with fasta_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                if cur > 0:
+                    lens.append(cur)
+                cur = 0
+            else:
+                cur += len(line.strip())
+    if cur > 0:
+        lens.append(cur)
+    if not lens:
+        return 0, 0, 0
+    lens.sort(reverse=True)
+    tot = sum(lens)
+    acc = 0
+    n50 = 0
+    for l in lens:
+        acc += l
+        if acc * 2 >= tot:
+            n50 = l
+            break
+    return len(lens), tot, n50
+
+
+class CarinaAssembler:
+    """Zero-tuning, haplotype-resolved de novo genome assembler.
+
+    Unifies short reads (Illumina), PacBio HiFi, Oxford Nanopore (ONT), and
+    unlabeled multi-technology hybrid read streams under a single zero-flag core.
+    """
+
+    def __init__(self, threads: int | None = None) -> None:
+        self.threads = int(threads or min(16, os.cpu_count() or 4))
+        self.core_bin = find_or_build_core()
+
+    def assemble(
+        self,
+        reads: str | os.PathLike[str],
+        out_fasta: str | os.PathLike[str],
+        *,
+        reads2: str | os.PathLike[str] | None = None,
+        out_gfa: str | os.PathLike[str] | None = None,
+        out_stats: str | os.PathLike[str] | None = None,
+    ) -> AssemblyResult:
+        """Assemble raw FASTQ/FASTA (plain or .gz) reads into phased contigs."""
+        r1 = Path(reads)
+        if not r1.is_file():
+            raise FileNotFoundError(f"Input read file not found: {r1}")
+        r2 = Path(reads2) if reads2 is not None else None
+        if r2 is not None and not r2.is_file():
+            raise FileNotFoundError(f"Second paired-end read file not found: {r2}")
+
+        out_fa = Path(out_fasta)
+        out_fa.parent.mkdir(parents=True, exist_ok=True)
+        gfa_p = Path(out_gfa) if out_gfa is not None else None
+        if gfa_p is not None:
+            gfa_p.parent.mkdir(parents=True, exist_ok=True)
+
+        cleanup_stats = False
+        if out_stats is not None:
+            st_p = Path(out_stats)
+            st_p.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            fd, tmp_name = tempfile.mkstemp(prefix="carina_stats_", suffix=".json")
+            os.close(fd)
+            st_p = Path(tmp_name)
+            cleanup_stats = True
+
+        cmd = [
+            str(self.core_bin),
+            "--reads",
+            str(r1),
+            "--out",
+            str(out_fa),
+            "--stats",
+            str(st_p),
+            "--threads",
+            str(self.threads),
+        ]
+        if r2 is not None:
+            cmd += ["--reads2", str(r2)]
+        if gfa_p is not None:
+            cmd += ["--gfa", str(gfa_p)]
+
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        elapsed = time.perf_counter() - t0
+        if proc.returncode != 0:
+            if cleanup_stats and st_p.exists():
+                st_p.unlink()
+            raise RuntimeError(
+                f"carina_core exited with code {proc.returncode}:\n{proc.stderr[-1000:]}"
+            )
+
+        stats: dict[str, Any] = {}
+        if st_p.is_file() and st_p.stat().st_size > 0:
+            stats = json.loads(st_p.read_text(encoding="utf-8"))
+        if cleanup_stats and st_p.exists():
+            st_p.unlink()
+
+        n_ctgs, tot_bp, n50 = _fasta_stats(out_fa)
+        return AssemblyResult(
+            fasta_path=out_fa,
+            gfa_path=gfa_p,
+            stats_path=None if cleanup_stats else st_p,
+            n_contigs=n_ctgs,
+            total_bp=tot_bp,
+            n50=n50,
+            n_circular=int(stats.get("n_circular", 0)),
+            regimes_detected=int(stats.get("regimes_M", 0)),
+            mode=str(stats.get("mode", "unknown")),
+            elapsed_s=round(elapsed, 3),
+            stats=stats,
+        )
+
+
+def assemble(
+    reads: str | os.PathLike[str],
+    out_fasta: str | os.PathLike[str],
+    *,
+    reads2: str | os.PathLike[str] | None = None,
+    out_gfa: str | os.PathLike[str] | None = None,
+    out_stats: str | os.PathLike[str] | None = None,
+    threads: int | None = None,
+) -> AssemblyResult:
+    """One-call convenience wrapper for CARINA zero-tuning de novo assembly."""
+    return CarinaAssembler(threads=threads).assemble(
+        reads=reads,
+        out_fasta=out_fasta,
+        reads2=reads2,
+        out_gfa=out_gfa,
+        out_stats=out_stats,
+    )

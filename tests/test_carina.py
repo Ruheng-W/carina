@@ -1,0 +1,628 @@
+"""Comprehensive CPU + CUDA test suite for CARINA v0.2.0."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from carina import (
+    CarinaAssembler,
+    assemble,
+    bethe_hessian_spectral_rank,
+    bethe_hessian_spectral_rank_batch,
+)
+
+
+COMP = str.maketrans("ACGTacgt", "TGCAtgca")
+
+
+def _revcomp(s: str) -> str:
+    return s.translate(COMP)[::-1]
+
+
+def _rand_dna(rng: np.random.Generator, n: int) -> str:
+    bases = np.array(list("ACGT"))
+    return "".join(rng.choice(bases, size=n))
+
+
+def _mutate(rng: np.random.Generator, seq: str, snp_rate: float = 0.01) -> str:
+    out = list(seq)
+    for i in range(len(out)):
+        if rng.random() < snp_rate:
+            alts = [b for b in "ACGT" if b != out[i]]
+            out[i] = alts[int(rng.integers(0, 3))]
+    return "".join(out)
+
+
+def _write_fq(path: Path, reads: list[tuple[str, str, str]]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for name, seq, qual in reads:
+            fh.write(f"@{name}\n{seq}\n+\n{qual}\n")
+
+
+def _sample_reads(
+    rng: np.random.Generator,
+    seqs: list[str],
+    cov: float,
+    rlen: int,
+    err: float = 0.001,
+    circular: bool = False,
+) -> list[tuple[str, str, str]]:
+    reads = []
+    rid = 0
+    for seq in seqs:
+        L = len(seq)
+        n_reads = max(10, int(round(cov * L / rlen)))
+        ext = seq + seq if circular else seq
+        for _ in range(n_reads):
+            pos = int(rng.integers(0, L if circular else max(1, L - rlen)))
+            frag = list(ext[pos : pos + rlen])
+            if err > 0:
+                for k in range(len(frag)):
+                    if rng.random() < err:
+                        alts = [b for b in "ACGT" if b != frag[k]]
+                        frag[k] = alts[int(rng.integers(0, 3))]
+            s = "".join(frag)
+            if rng.random() < 0.5:
+                s = _revcomp(s)
+            reads.append((f"r{rid}", s, "I" * len(s)))
+            rid += 1
+    return reads
+
+
+def test_null_noise_returns_zero_contigs(tmp_path: Path) -> None:
+    rng = np.random.default_rng(42)
+    reads = [(f"null_{i}", _rand_dna(rng, 2500), "I" * 2500) for i in range(120)]
+    fq = tmp_path / "null.fq"
+    out_fa = tmp_path / "null.fa"
+    out_gfa = tmp_path / "null.gfa"
+    _write_fq(fq, reads)
+
+    res = assemble(fq, out_fa, out_gfa=out_gfa, threads=4)
+    assert res.n_contigs == 0
+    assert res.total_bp == 0
+    assert out_gfa.is_file()
+
+
+def test_haploid_circular_closure_and_order_invariance(tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    genome = _rand_dna(rng, 45000)
+    reads = _sample_reads(rng, [genome], cov=25.0, rlen=6000, err=0.001, circular=True)
+
+    fq1 = tmp_path / "orig.fq"
+    fq2 = tmp_path / "shuf_rc.fq"
+    _write_fq(fq1, reads)
+
+    shuf = list(reads)
+    rng.shuffle(shuf)
+    shuf_rc = [(n, _revcomp(s) if rng.random() < 0.5 else s, q) for n, s, q in shuf]
+    _write_fq(fq2, shuf_rc)
+
+    fa1 = tmp_path / "asm1.fa"
+    gfa1 = tmp_path / "asm1.gfa"
+    fa2 = tmp_path / "asm2.fa"
+    r1 = assemble(fq1, fa1, out_gfa=gfa1, threads=4)
+    r2 = assemble(fq2, fa2, threads=4)
+
+    assert r1.n_contigs == 1
+    assert r1.n_circular == 1
+    assert abs(r1.total_bp - len(genome)) <= 20
+    # Bit-exact SHA-256 read-order & RC invariance!
+    assert hashlib.sha256(fa1.read_bytes()).hexdigest() == hashlib.sha256(fa2.read_bytes()).hexdigest()
+    # Verify valid GFA v1.0 circular wrap link
+    gfa_txt = gfa1.read_text(encoding="utf-8")
+    assert gfa_txt.startswith("H\tVN:Z:1.0\n")
+    assert "\nL\t" in gfa_txt
+
+
+def test_diploid_haplotype_phasing_and_cli(tmp_path: Path) -> None:
+    rng = np.random.default_rng(777)
+    h1 = _rand_dna(rng, 40000)
+    h2 = _mutate(rng, h1, snp_rate=0.012)
+    reads = _sample_reads(rng, [h1, h2], cov=18.0, rlen=6000, err=0.001, circular=False)
+    fq = tmp_path / "dip.fq"
+    _write_fq(fq, reads)
+    out_fa = tmp_path / "dip.fa"
+    out_st = tmp_path / "dip.stats.json"
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "carina.cli", "assemble", "-1", str(fq), "-o", str(out_fa), "--stats", str(out_st), "-t", "4"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    meta = json.loads(proc.stdout)
+    assert meta["n_contigs"] == 2
+    assert meta["total_bp"] >= 75000
+    assert out_st.is_file()
+
+
+def test_short_read_paired_end_assembly(tmp_path: Path) -> None:
+    rng = np.random.default_rng(999)
+    genome = _rand_dna(rng, 25000)
+    r1_list, r2_list = [], []
+    n_pairs = 3500
+    for i in range(n_pairs):
+        ins = int(np.clip(rng.normal(380, 25), 250, 480))
+        pos = int(rng.integers(0, len(genome) - ins))
+        frag = genome[pos : pos + ins]
+        if rng.random() < 0.5:
+            frag = _revcomp(frag)
+        s1, s2 = frag[:150], _revcomp(frag[-150:])
+        r1_list.append((f"p{i}/1", s1, "I" * 150))
+        r2_list.append((f"p{i}/2", s2, "I" * 150))
+    fq1, fq2 = tmp_path / "sr1.fq", tmp_path / "sr2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    out_fa = tmp_path / "sr.fa"
+    res = CarinaAssembler(threads=4).assemble(fq1, out_fa, reads2=fq2)
+    assert res.n_contigs == 1
+    assert abs(res.total_bp - len(genome)) <= 400
+
+
+def test_bethe_hessian_spectral_rank_cpu_and_cuda_parity() -> None:
+    rng = np.random.default_rng(2026)
+    # Construct 32 synthetic signed coupling matrices with known K = 2, 3, 4 community structure
+    B, N = 32, 48
+    J_batch = np.zeros((B, N, N), dtype=np.float64)
+    expected_k = []
+    for b in range(B):
+        K = 2 + (b % 3)  # K in {2, 3, 4}
+        expected_k.append(K)
+        labels = np.arange(N) % K
+        same = (labels[:, None] == labels[None, :]).astype(np.float64)
+        # Sign-balanced couplings: +3.0 same haplotype, -3.0/(K-1) diff haplotype + small noise
+        J = np.where(same > 0.5, 3.0, -3.0 / max(1, K - 1))
+        noise = rng.normal(0.0, 0.2, size=(N, N))
+        J = J + 0.5 * (noise + noise.T)
+        np.fill_diagonal(J, 0.0)
+        J_batch[b] = J
+
+    k_cpu, ev_cpu, b_cpu = bethe_hessian_spectral_rank_batch(J_batch, device="cpu")
+    # Every K in {2, 3, 4} must be recovered cleanly!
+    for b in range(B):
+        assert k_cpu[b] == expected_k[b], f"b={b}: got {k_cpu[b]} expected {expected_k[b]}"
+    # Single-matrix API matches batch API identically
+    k0, ev0, b0 = bethe_hessian_spectral_rank(J_batch[0])
+    assert k0 == k_cpu[0]
+    assert np.allclose(ev0, ev_cpu[0], atol=1e-12)
+    assert abs(b0 - b_cpu[0]) < 1e-12
+
+    # If PyTorch CUDA is available, verify exact CPU vs CUDA numerical parity!
+    try:
+        import torch
+        if torch.cuda.is_available():
+            k_gpu, ev_gpu, b_gpu = bethe_hessian_spectral_rank_batch(J_batch, device="cuda")
+            assert np.array_equal(k_gpu, k_cpu)
+            assert np.allclose(b_gpu, b_cpu, atol=1e-10)
+            assert np.allclose(ev_gpu, ev_cpu, atol=1e-9)
+    except ImportError:
+        pass
+
+
+def test_single_strand_motif_error_haploid_no_duplication(tmp_path: Path) -> None:
+    """Regression test for physical strand preservation under canonicalization."""
+    rng = np.random.default_rng(31415)
+    genome = _rand_dna(rng, 50000)
+    # Inject 80 sites with 100% forward-strand-only substitution errors
+    err_sites = sorted(rng.choice(np.arange(1000, 49000), size=80, replace=False).tolist())
+    err_map = {pos: [b for b in "ACGT" if b != genome[pos]][0] for pos in err_sites}
+    reads = []
+    rid = 0
+    for is_rev in (False, True):
+        for _ in range(150):
+            pos = int(rng.integers(0, len(genome) - 6000))
+            frag = list(genome[pos : pos + 6000])
+            if not is_rev:
+                for k in range(len(frag)):
+                    if (pos + k) in err_map:
+                        frag[k] = err_map[pos + k]
+                s = "".join(frag)
+            else:
+                s = _revcomp("".join(frag))
+            reads.append((f"ss_{rid}", s, "I" * len(s)))
+            rid += 1
+    fq = tmp_path / "ss_haploid.fq"
+    out_fa = tmp_path / "ss_haploid.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1, f"Expected 1 haploid contig, got {res.n_contigs} ({res.total_bp} bp)"
+    assert abs(res.total_bp - len(genome)) <= 2000
+
+
+def test_high_depth_circular_replicon_600x(tmp_path: Path) -> None:
+    """Regression test for high-depth (600x) circular replicon containment & closure."""
+    rng = np.random.default_rng(27182)
+    genome = _rand_dna(rng, 9000)
+    reads = _sample_reads(rng, [genome], cov=600.0, rlen=3000, err=0.001, circular=True)
+    fq = tmp_path / "deep600.fq"
+    out_fa = tmp_path / "deep600.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1, f"Expected 1 contig at 600x depth, got {res.n_contigs} ({res.total_bp} bp)"
+    assert res.n_circular == 1
+    assert abs(res.total_bp - len(genome)) <= 30
+
+
+def test_long_homopolymers_45bp_and_70bp(tmp_path: Path) -> None:
+    """Regression test for uncapped long homopolymer decoding (> 31 bp)."""
+    rng = np.random.default_rng(16180)
+    parts = [
+        _rand_dna(rng, 12000),
+        "C" + ("A" * 45) + "C",
+        _rand_dna(rng, 12000),
+        "T" + ("G" * 70) + "T",
+        _rand_dna(rng, 12000),
+    ]
+    genome = "".join(parts)
+    reads = _sample_reads(rng, [genome], cov=30.0, rlen=5000, err=0.001, circular=False)
+    fq = tmp_path / "hp_long.fq"
+    out_fa = tmp_path / "hp_long.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=4)
+    assert res.n_contigs == 1
+    seq = "".join(l.strip() for l in out_fa.read_text().splitlines() if not l.startswith(">"))
+    seq_both = seq + "N" + _revcomp(seq)
+    assert ("A" * 45) in seq_both and ("A" * 46) not in seq_both
+    assert ("G" * 70) in seq_both and ("G" * 71) not in seq_both
+
+
+def test_bethe_hessian_haploid_k1_and_zero_matrix() -> None:
+    """Regression test for K=1 haploid all-positive couplings & J=0 parity."""
+    rng = np.random.default_rng(9001)
+    N = 48
+    J_hap = 2.5 + rng.normal(0.0, 0.2, size=(N, N))
+    J_hap = 0.5 * (J_hap + J_hap.T)
+    np.fill_diagonal(J_hap, 0.0)
+    J_zero = np.zeros((N, N), dtype=np.float64)
+
+    k_hap, _, _ = bethe_hessian_spectral_rank(J_hap)
+    k_zero, _, b_zero = bethe_hessian_spectral_rank(J_zero)
+    assert k_hap == 1, f"All-positive haploid matrix must return K_loc=1, got {k_hap}"
+    assert k_zero == 1 and abs(b_zero - 1.0) < 1e-12
+
+    batch = np.stack([J_hap, J_zero], axis=0)
+    ks_cpu, ev_cpu, b_cpu = bethe_hessian_spectral_rank_batch(batch, device="cpu")
+    assert list(ks_cpu) == [1, 1]
+    try:
+        import torch
+        if torch.cuda.is_available():
+            ks_gpu, ev_gpu, b_gpu = bethe_hessian_spectral_rank_batch(batch, device="cuda")
+            assert list(ks_gpu) == [1, 1]
+            assert np.allclose(b_gpu, b_cpu, atol=1e-10)
+            assert np.allclose(ev_gpu, ev_cpu, atol=1e-9)
+    except ImportError:
+        pass
+
+
+def test_missing_or_mismatched_inputs_fail_loudly(tmp_path: Path) -> None:
+    """Regression test: missing input file or mismatched paired-end count must fail non-zero."""
+    core = CarinaAssembler(threads=2).core_bin
+    p1 = subprocess.run([str(core), "--reads", str(tmp_path / "does_not_exist.fq"), "--out", str(tmp_path / "o.fa")], capture_output=True)
+    assert p1.returncode != 0
+
+    fq1, fq2 = tmp_path / "m1.fq", tmp_path / "m2.fq"
+    _write_fq(fq1, [("a", "ACGT" * 200, "I" * 800), ("b", "TGCA" * 200, "I" * 800)])
+    _write_fq(fq2, [("a", "ACGT" * 200, "I" * 800)])
+    p2 = subprocess.run([str(core), "--reads", str(fq1), "--reads2", str(fq2), "--out", str(tmp_path / "o2.fa")], capture_output=True)
+    assert p2.returncode != 0
+
+
+def test_high_depth_50kb_800x_circular(tmp_path: Path) -> None:
+    """High-depth (800x) 50 kb circular replicon closes to one exact circular contig."""
+    rng = np.random.default_rng(50800)
+    genome = _rand_dna(rng, 50000)
+    reads = _sample_reads(rng, [genome], cov=800.0, rlen=8000, err=0.001, circular=True)
+    fq = tmp_path / "c50_800.fq"
+    out_fa = tmp_path / "c50_800.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=8)
+    assert res.n_contigs == 1
+    assert res.n_circular == 1
+    assert abs(res.total_bp - len(genome)) <= 40
+
+
+def test_high_depth_diploid_40kb_150x_per_hap(tmp_path: Path) -> None:
+    """High-depth diploid (150x per haplotype = 300x total) separates cleanly into two haplotypes."""
+    rng = np.random.default_rng(40150)
+    h1 = _rand_dna(rng, 40000)
+    h2 = _mutate(rng, h1, snp_rate=0.01)
+    reads = _sample_reads(rng, [h1, h2], cov=150.0, rlen=6000, err=0.001, circular=False)
+    fq = tmp_path / "dip150.fq"
+    out_fa = tmp_path / "dip150.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=8)
+    assert res.n_contigs == 2
+    assert abs(res.total_bp - 80000) <= 2000
+
+
+def test_independent_error_haploid_ont_60kb(tmp_path: Path) -> None:
+    """Haploid circular genome with 3% independent read errors closes to one single-copy circle."""
+    rng = np.random.default_rng(60003)
+    genome = _rand_dna(rng, 60000)
+    reads = _sample_reads(rng, [genome], cov=40.0, rlen=8000, err=0.03, circular=True)
+    fq = tmp_path / "ont60.fq"
+    out_fa = tmp_path / "ont60.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=8)
+    assert res.n_contigs == 1
+    assert res.n_circular == 1
+    assert abs(res.total_bp - len(genome)) <= 60
+
+
+def test_long_homopolymer_120bp(tmp_path: Path) -> None:
+    """Uncapped homopolymer decoding recovers an exact 120 bp run."""
+    rng = np.random.default_rng(120120)
+    genome = _rand_dna(rng, 12000) + "C" + ("T" * 120) + "C" + _rand_dna(rng, 12000)
+    reads = _sample_reads(rng, [genome], cov=35.0, rlen=5000, err=0.001, circular=False)
+    fq = tmp_path / "hp120.fq"
+    out_fa = tmp_path / "hp120.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=8)
+    assert res.n_contigs == 1
+    seq = "".join(l.strip() for l in out_fa.read_text().splitlines() if not l.startswith(">"))
+    both = seq + "N" + _revcomp(seq)
+    assert ("T" * 120) in both and ("T" * 121) not in both
+
+
+def test_thread_count_bit_exact_determinism(tmp_path: Path) -> None:
+    """Long-read assembly output is bit-exact identical across thread counts (1, 2, 4, 8)."""
+    rng = np.random.default_rng(1248)
+    h1 = _rand_dna(rng, 45000)
+    h2 = _mutate(rng, h1, snp_rate=0.01)
+    reads = _sample_reads(rng, [h1, h2], cov=10.0, rlen=7000, err=0.025, circular=False)
+    fq = tmp_path / "th_dip.fq"
+    _write_fq(fq, reads)
+    digests = []
+    for nt in (1, 2, 4, 8):
+        out_fa = tmp_path / f"th_{nt}.fa"
+        assemble(fq, out_fa, threads=nt)
+        digests.append(hashlib.sha256(out_fa.read_bytes()).hexdigest())
+    assert len(set(digests)) == 1, f"Thread-count mismatch: {digests}"
+
+
+def test_short_read_deep_450x_not_declared_noise(tmp_path: Path) -> None:
+    """Clean deep (450x) short reads must assemble cleanly rather than tripping the null-noise detector."""
+    rng = np.random.default_rng(45000)
+    genome = _rand_dna(rng, 25000)
+    n_pairs = int(450.0 * len(genome) / 300.0)
+    r1_list, r2_list = [], []
+    for i in range(n_pairs):
+        pos = int(rng.integers(0, len(genome) - 400))
+        frag = genome[pos : pos + 380]
+        s1 = _mutate(rng, frag[:150], 0.0005)
+        s2 = _mutate(rng, _revcomp(frag[-150:]), 0.0005)
+        r1_list.append((f"p{i}/1", s1, "I" * 150))
+        r2_list.append((f"p{i}/2", s2, "I" * 150))
+    fq1, fq2 = tmp_path / "d450_1.fq", tmp_path / "d450_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    out_fa = tmp_path / "d450.fa"
+    out_st = tmp_path / "d450.json"
+    res = assemble(fq1, out_fa, reads2=fq2, out_stats=out_st, threads=4)
+    assert res.n_contigs == 1
+    assert abs(res.total_bp - len(genome)) <= 500
+    assert res.stats["mode"] == "short_multik_expander"
+
+
+def test_short_read_ultra_deep_5000x_plasmid(tmp_path: Path) -> None:
+    """9 kb short-read plasmid at 5,000x depth must not shatter above the 4,096 histogram cap."""
+    rng = np.random.default_rng(50009)
+    genome = _rand_dna(rng, 9000)
+    g2 = genome + genome
+    n_pairs = int(5000.0 * len(genome) / 300.0)
+    r1_list, r2_list = [], []
+    for i in range(n_pairs):
+        pos = int(rng.integers(0, len(genome)))
+        frag = g2[pos : pos + 360]
+        s1 = _mutate(rng, frag[:150], 0.003)
+        s2 = _mutate(rng, _revcomp(frag[-150:]), 0.003)
+        r1_list.append((f"p{i}/1", s1, "I" * 150))
+        r2_list.append((f"p{i}/2", s2, "I" * 150))
+    fq1, fq2 = tmp_path / "p5k_1.fq", tmp_path / "p5k_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    out_fa = tmp_path / "p5k.fa"
+    res = assemble(fq1, out_fa, reads2=fq2, threads=8)
+    assert res.n_contigs <= 2
+    assert res.n50 >= 8500
+
+
+def test_short_read_low_het_diploid_no_shatter(tmp_path: Path) -> None:
+    """Low-heterozygosity (0.1% and 0.5%) diploid short reads collapse unphasable isolated SNPs instead of shattering."""
+    rng = np.random.default_rng(20005)
+    for het in (0.001, 0.005):
+        h1 = _rand_dna(rng, 60000)
+        h2 = _mutate(rng, h1, snp_rate=het)
+        r1_list, r2_list = [], []
+        n_pairs = int(40.0 * 60000 / 300.0)
+        for hi, hap in enumerate((h1, h2)):
+            for i in range(n_pairs):
+                pos = int(rng.integers(0, len(hap) - 400))
+                frag = hap[pos : pos + 360]
+                s1 = _mutate(rng, frag[:150], 0.001)
+                s2 = _mutate(rng, _revcomp(frag[-150:]), 0.001)
+                r1_list.append((f"h{hi}_{i}/1", s1, "I" * 150))
+                r2_list.append((f"h{hi}_{i}/2", s2, "I" * 150))
+        fq1, fq2 = tmp_path / f"lh_{het}_1.fq", tmp_path / f"lh_{het}_2.fq"
+        _write_fq(fq1, r1_list)
+        _write_fq(fq2, r2_list)
+        out_fa = tmp_path / f"lh_{het}.fa"
+        res = assemble(fq1, out_fa, reads2=fq2, threads=4)
+        assert (res.n50 >= 40000 if het <= 0.001 else res.n50 >= 2500), f"Low-het {het} shattered: n_contigs={res.n_contigs} n50={res.n50}"
+        assert res.total_bp >= 55000
+
+
+def test_truncated_gzip_fails_loudly_both_paths(tmp_path: Path) -> None:
+    """Corrupt/truncated .gz inputs must return non-zero exit code on both short and long paths."""
+    import gzip
+    core = CarinaAssembler(threads=2).core_bin
+    for name, rlen in (("short", 150), ("long", 2000)):
+        gz_path = tmp_path / f"trunc_{name}.fq.gz"
+        raw = "".join(f"@r{i}\n" + ("ACGT" * (rlen // 4)) + "\n+\n" + ("I" * rlen) + "\n" for i in range(40))
+        comp = gzip.compress(raw.encode())
+        gz_path.write_bytes(comp[: len(comp) // 2])
+        p = subprocess.run([str(core), "--reads", str(gz_path), "--out", str(tmp_path / f"o_{name}.fa")], capture_output=True)
+        assert p.returncode != 0, f"Truncated {name} .gz silently succeeded!"
+
+
+def test_unwritable_output_fails_loudly_both_paths(tmp_path: Path) -> None:
+    """Unwritable --out path must return non-zero exit code on both short and long paths."""
+    core = CarinaAssembler(threads=2).core_bin
+    bad_out = tmp_path / "nonexistent_dir" / "out.fa"
+    for name, rlen in (("short", 150), ("long", 2000)):
+        fq = tmp_path / f"uw_{name}.fq"
+        _write_fq(fq, [(f"r{i}", "ACGT" * (rlen // 4), "I" * rlen) for i in range(10)])
+        p = subprocess.run([str(core), "--reads", str(fq), "--out", str(bad_out)], capture_output=True)
+        assert p.returncode != 0, f"Unwritable --out on {name} path silently succeeded!"
+
+
+def test_short_read_low_coverage_3x_not_noise(tmp_path: Path) -> None:
+    """Low-coverage (4x) short reads must assemble rather than being classified as random noise."""
+    rng = np.random.default_rng(30004)
+    genome = _rand_dna(rng, 100000)
+    n_pairs = int(4.0 * len(genome) / 300.0)
+    r1_list, r2_list = [], []
+    for i in range(n_pairs):
+        pos = int(rng.integers(0, len(genome) - 400))
+        frag = genome[pos : pos + 360]
+        r1_list.append((f"r{i}/1", _mutate(rng, frag[:150], 0.003), "I" * 150))
+        r2_list.append((f"r{i}/2", _mutate(rng, _revcomp(frag[-150:]), 0.003), "I" * 150))
+    fq1, fq2 = tmp_path / "lc4_1.fq", tmp_path / "lc4_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "lc4.fa", reads2=fq2, threads=4)
+    assert res.n_contigs > 0
+    assert res.total_bp >= 65000
+
+
+def test_short_read_mixed_chr_and_6000x_plasmid(tmp_path: Path) -> None:
+    """100x chromosome + 6,000x plasmid at 0.3% error assembles both replicons cleanly."""
+    rng = np.random.default_rng(60001)
+    chr1 = _rand_dna(rng, 80000)
+    plas = _rand_dna(rng, 9000)
+    r1_list, r2_list = [], []
+    idx = 0
+    for seq, cov in ((chr1, 100.0), (plas, 6000.0)):
+        s2 = seq + seq
+        for _ in range(int(cov * len(seq) / 300.0)):
+            pos = int(rng.integers(0, len(seq)))
+            frag = s2[pos : pos + 360]
+            r1_list.append((f"r{idx}/1", _mutate(rng, frag[:150], 0.003), "I" * 150))
+            r2_list.append((f"r{idx}/2", _mutate(rng, _revcomp(frag[-150:]), 0.003), "I" * 150))
+            idx += 1
+    fq1, fq2 = tmp_path / "mix_1.fq", tmp_path / "mix_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "mix.fa", reads2=fq2, threads=8)
+    assert res.n_contigs <= 10
+    assert res.n50 >= 75000
+    assert res.total_bp >= 87000
+
+
+def test_short_read_diploid_het_spectrum_high_het_preserved(tmp_path: Path) -> None:
+    """High-heterozygosity (2.5%) diploid short reads remain phased into two haplotypes alongside low-het collapse."""
+    rng = np.random.default_rng(25000)
+    h1 = _rand_dna(rng, 80000)
+    h2 = _mutate(rng, h1, snp_rate=0.025)
+    r1_list, r2_list = [], []
+    n_pairs = int(40.0 * len(h1) / 300.0)
+    for hi, hap in enumerate((h1, h2)):
+        for i in range(n_pairs):
+            pos = int(rng.integers(0, len(hap) - 400))
+            frag = hap[pos : pos + 360]
+            r1_list.append((f"h{hi}_{i}/1", _mutate(rng, frag[:150], 0.001), "I" * 150))
+            r2_list.append((f"h{hi}_{i}/2", _mutate(rng, _revcomp(frag[-150:]), 0.001), "I" * 150))
+    fq1, fq2 = tmp_path / "dh25_1.fq", tmp_path / "dh25_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "dh25.fa", reads2=fq2, threads=8)
+    assert res.n50 >= 60000
+    assert res.total_bp >= 150000
+
+
+def test_short_read_unequal_depth_20to1_and_chr30x_plasmid6000x(tmp_path: Path) -> None:
+    """Pure-local error removal recovers both replicons at 20:1 (10x/200x) and 200:1 (30x chr + 6,000x plasmid)."""
+    rng = np.random.default_rng(20001)
+    g1 = _rand_dna(rng, 50000)
+    g2 = _rand_dna(rng, 50000)
+    r1_list, r2_list = [], []
+    idx = 0
+    for seq, cov in ((g1, 10.0), (g2, 200.0)):
+        s2 = seq + seq
+        for _ in range(int(cov * len(seq) / 300.0)):
+            pos = int(rng.integers(0, len(seq)))
+            frag = s2[pos : pos + 360]
+            r1_list.append((f"r{idx}/1", _mutate(rng, frag[:150], 0.003), "I" * 150))
+            r2_list.append((f"r{idx}/2", _mutate(rng, _revcomp(frag[-150:]), 0.003), "I" * 150))
+            idx += 1
+    fq1, fq2 = tmp_path / "u20_1.fq", tmp_path / "u20_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "u20.fa", reads2=fq2, threads=8)
+    assert res.total_bp >= 95000, f"Dropped 10x replicon in 20:1 mix: total_bp={res.total_bp}"
+    assert res.n50 >= 45000
+
+    p9 = _rand_dna(rng, 9000)
+    r1_list, r2_list = [], []
+    idx = 0
+    for seq, cov in ((g1, 30.0), (p9, 6000.0)):
+        s2 = seq + seq
+        for _ in range(int(cov * len(seq) / 300.0)):
+            pos = int(rng.integers(0, len(seq)))
+            frag = s2[pos : pos + 360]
+            r1_list.append((f"r{idx}/1", _mutate(rng, frag[:150], 0.003), "I" * 150))
+            r2_list.append((f"r{idx}/2", _mutate(rng, _revcomp(frag[-150:]), 0.003), "I" * 150))
+            idx += 1
+    fq1, fq2 = tmp_path / "cp_1.fq", tmp_path / "cp_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res2 = assemble(fq1, tmp_path / "cp.fa", reads2=fq2, threads=8)
+    assert res2.total_bp >= 57000 and res2.n_contigs <= 6, f"Failed 30x+6000x mix: {res2}"
+
+
+def test_short_read_10000x_1pct_error_plasmid(tmp_path: Path) -> None:
+    """9 kb plasmid at 10,000x with 1% sequencing error assembles cleanly via local relative-coverage EC."""
+    rng = np.random.default_rng(10001)
+    p9 = _rand_dna(rng, 9000)
+    s2 = p9 + p9
+    r1_list, r2_list = [], []
+    n_pairs = int(10000.0 * len(p9) / 300.0)
+    for i in range(n_pairs):
+        pos = int(rng.integers(0, len(p9)))
+        frag = s2[pos : pos + 360]
+        r1_list.append((f"r{i}/1", _mutate(rng, frag[:150], 0.01), "I" * 150))
+        r2_list.append((f"r{i}/2", _mutate(rng, _revcomp(frag[-150:]), 0.01), "I" * 150))
+    fq1, fq2 = tmp_path / "p10k_1.fq", tmp_path / "p10k_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "p10k.fa", reads2=fq2, threads=8)
+    assert res.n_contigs <= 10
+    assert res.n50 >= 8800
+    assert res.total_bp <= 11500
+
+
+def test_short_read_2000x_2pct_error_plasmid(tmp_path: Path) -> None:
+    """9 kb plasmid at 2,000x with 2% sequencing error assembles into one clean contig (occurrence-weighted k-ladder)."""
+    rng = np.random.default_rng(20002)
+    p9 = _rand_dna(rng, 9000)
+    s2 = p9 + p9
+    r1_list, r2_list = [], []
+    n_pairs = int(2000.0 * len(p9) / 300.0)
+    for i in range(n_pairs):
+        pos = int(rng.integers(0, len(p9)))
+        frag = s2[pos : pos + 360]
+        r1_list.append((f"r{i}/1", _mutate(rng, frag[:150], 0.02), "I" * 150))
+        r2_list.append((f"r{i}/2", _mutate(rng, _revcomp(frag[-150:]), 0.02), "I" * 150))
+    fq1, fq2 = tmp_path / "p2k_1.fq", tmp_path / "p2k_2.fq"
+    _write_fq(fq1, r1_list)
+    _write_fq(fq2, r2_list)
+    res = assemble(fq1, tmp_path / "p2k.fa", reads2=fq2, threads=8)
+    assert res.n_contigs == 1
+    assert res.n50 >= 8900

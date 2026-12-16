@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+src/carina/_bin/
+.DS_Store

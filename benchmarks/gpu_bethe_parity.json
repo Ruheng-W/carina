@@ -1,0 +1,35 @@
+{
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "runs": [
+    {
+      "batch_B": 128,
+      "matrix_N": 48,
+      "cpu_s": 0.0991,
+      "gpu_s": 0.1332,
+      "speedup_x": 0.74,
+      "exact_k_match": true,
+      "k_accuracy_1to4": 1.0,
+      "max_eval_diff": 1.4210854715202004e-14
+    },
+    {
+      "batch_B": 512,
+      "matrix_N": 64,
+      "cpu_s": 0.6,
+      "gpu_s": 0.0368,
+      "speedup_x": 16.31,
+      "exact_k_match": true,
+      "k_accuracy_1to4": 1.0,
+      "max_eval_diff": 1.9539925233402755e-14
+    },
+    {
+      "batch_B": 1024,
+      "matrix_N": 96,
+      "cpu_s": 2.645,
+      "gpu_s": 0.1458,
+      "speedup_x": 18.14,
+      "exact_k_match": true,
+      "k_accuracy_1to4": 1.0,
+      "max_eval_diff": 2.7533531010703882e-14
+    }
+  ]
+}
