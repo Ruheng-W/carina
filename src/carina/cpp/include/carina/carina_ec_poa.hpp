@@ -2955,7 +2955,7 @@ static inline PolishPoaStats polish_contigs_poa(
                     }
                 }
                 if (chits.empty()) continue;
-                std::sort(chits.begin(), chits.end());
+                std::sort(chits.begin(), chits.end(), [](const CHit& a, const CHit& b) { return a < b; });
 
                 struct CCand {
                     int votes;
