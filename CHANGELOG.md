@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to CARINA. Numbers come from the README and release notes of each version.
+
+## v0.4.0 — 2026-12-17
+
+- **Trio binning:** k = 31 parent-unique hap-mers label proband reads; three damped neighbor-propagation rounds plus junction and bridge locking spread the phase. Real GIAB HG002 chr20:10–15 Mb Hamming error drops from 26–29% (proband only) to 1.26% / 1.62%; on the chr20 CMRG region it reaches 7.53% / 1.22% (hifiasm trio: 17.20% / 2.40%). Illumina 2×150 parents give ≤ 1.1% mixing.
+- **Native BGZF long-read uBAM/BAM input,** 100% bit-exact with the equivalent FASTQ run.
+- **Experimental single-parent duo mode** (`--maternal` or `--paternal` alone).
+- **Clear exit code 2** for unusable inputs (shallow, unrelated, empty, or corrupt parental files; short-read probands with parents; short-read BAM).
+- **Compiler-free native wheels.**
+- Single-sample output is byte-for-byte identical to v0.3.0 across all 9 real development and blind genomes and 87 synthetic truth sets. 36/36 tests pass; ASan/UBSan clean.
+
+## v0.3.0 — 2026-12-17
+
+- Pileup-mixed error parameters with a strand-concordance G-test, scale-free neighbor-degree outlier exclusion, a one-sided unspanned-overhang MDL chimera filter, and a ≥ 2% heterozygous-span gate for second-haplotype chains.
+- *E. coli* ONT contigs 145 → 49 and N50 1.46 → 5.24 Mb (matching Flye); *B. subtilis* ONT NGA50 3.21 Mb (+49% vs Flye); blind *S. aureus* ONT 2.90 Mb N50 / QV 19.6 in 2× less time than Flye and 3× less RAM than `hifiasm --ont`.
+- Compiler-free native wheels. Validated through 12 Mb microbial and yeast genomes; human-scale assembly is future work. 33/33 tests pass.
+
+## v0.2.0 — 2026-12-16
+
+- First release: one unified haplotype-resolved assembler across Illumina, PacBio HiFi, ONT, and unlabeled hybrid mixes (C++20/OpenMP, 26/26 tests).
+- 0 misassemblies across all 12/12 synthetic stress benchmarks, 0 bytes on random noise, bit-exact determinism.
+- Blind *S. aureus* Illumina N50 214.1 kb / 73 contigs / yak QV 59.8; diploid yeast HiFi N50 446.9 kb (within 4.7% of hifiasm); blind *E. coli* HiFi 3 contigs / N50 5.09 Mb at 2.1× less RAM than hifiasm.
+
+## Known limitations in detail
+
+Measured on v0.3.0 single-sample and v0.4.0 trio benchmarks.
+
+### Real single-technology ONT
+
+- *E. coli* R10.4 (ERR8958471): full 5.24 Mb chromosome recovered (5.98 Mb, 49 contigs, 16 misassemblies, QV 31.2; v0.2.0 gave 145 contigs, 10.79 Mb, 51 misassemblies). Flye: 2 contigs, QV 39.3; `hifiasm --ont`: 4 contigs, QV 38.5.
+- *B. subtilis* ONT: 11 contigs, 4.24 Mb (1.02×), NGA50 3.21 Mb (Flye 2.16 Mb), 1 misassembly; Flye has higher N50 (4.14 vs 3.24 Mb) and QV (29.1 vs 26.4).
+- Blind *S. aureus* ONT (DRR546397): 7 contigs, 2.96 Mb, 2.90 Mb N50, QV 19.6, matching Flye (2.90 Mb, QV 19.4) in half the runtime.
+- High-error older ONT chemistry or highly chimeric libraries can still show 1.3×–3.4× duplication on uncollapsed repeat bubbles (an earlier SRR37684257 run emitted 10.0 Mb for a 2.9 Mb genome).
+
+### Real HiFi
+
+- Diploid yeast: 433.2 kb N50, yak QV 49.0, 191 contigs (v0.2.0: 446.9 kb, 168 contigs; reference NGA50 291 → 292 kb) vs hifiasm (dip) 468.9 kb, 57.4, 116 contigs; 4.3× more contiguous than Flye (76.1 kb).
+- *E. coli* HiFi: matches hifiasm and Flye at 4.70 Mb N50 with 7 contigs (yak QV 57.4 vs ∞). Blind *E. coli* HiFi (ERR13744133): 7 contigs, N50 2.86 Mb, yak QV 62.8 vs 3 contigs, 5.04 Mb, ∞.
+
+### Short reads
+
+- Yeast PE: N50 46.8 kb with 7 misassemblies beats MEGAHIT (35.7 kb, 32) and runs 3.2× faster than SPAdes (72.4 kb N50).
+- *B. subtilis* PE: matches MEGAHIT NGA50 (45.0 vs 45.9 kb) with 2.7× fewer contigs, trailing on raw N50 (122.2 vs 146.7 kb).
+- Blind *S. aureus* PE (DRR250750): 209.7 kb N50 (3.4× MEGAHIT; within 7% of SPAdes' 225.6 kb in 6.1× less time and 3.3× less RAM).
+- Intermediate-heterozygosity diploids (~0.5%–1.5%, or 2% at 15×/hap, short 250 bp inserts, or single-end) sit in the insert-span phasing transition (N50 ~0.6–14 kb).
+- Minor strains below 20% relative abundance within 12% divergence are merged by the 20% bubble rule.
+- Short-read circular replicons keep their (k − 1) terminal wrap overlap in FASTA and report `n_circular: 0`.
+- Deep noisy regimes (3,000×–10,000× at 1%–2% errors) can keep 2–6 short residual error contigs beside the full genome.
+
+### Scale and memory
+
+- Largest genome benchmarked: 12 Mb (*S. cerevisiae*). 5 Mb bacterial HiFi needs ~10 GiB RAM. 3.1 Gb diploid human assembly needs external-memory sharded indexing, which the in-memory engine does not yet have.
+
+### Edge trade-offs
+
+- An earlier three-isolate check (DRR250738, DRR546376, ERR13744128) was downloaded before the final v0.3.0 freeze and replaced by the post-freeze holdouts in the README (the frozen engine gives 9 contigs / 2.94 Mb on DRR546376 ONT and 6 contigs / 4.77 Mb N50 on ERR13744128 HiFi).
+- A diploid chain whose heterozygous bubbles span < 2% of its length is emitted as one copy (seen only on *E. coli* ONT among tested genomes).
+- A replicon below ~3× beside a 60× replicon loses coverage (2× beside 60×: 87% → 67%; ≥ 3× stays within 2 points). An 8× minor strain beside a 60× strain at 1% divergence drops 68% → 52%.
+- Tetraploid HiFi: 98.4% mean (96.0% min) hap-mer completeness with 0 misassemblies (NGA50 95.2 kb) vs hifiasm 238 kb.
+- Unwritable `--gfa` or `--stats` paths warn without failing; truncated plain FASTQ is parsed up to the last complete record (truncated `.gz` exits with code 2); single-read inputs give an empty FASTA with exit code 0.
+
+### Trio and duo phasing
+
+- Trio and duo phasing need a long-read proband (a short-read child with parents exits with code 2) and parental 31-mer depth of ~6×/hap (weighted median ≥ 12). Shallow (≤ 5×/hap), grossly unrelated, wrong-locus, empty, missing, or corrupt parental files exit with code 2.
+- An unrelated parent of the same species can still pass the 0.5% identity check and give an unbalanced or empty haplotype file; duo mode does not check parental identity.
+- BAM/uBAM input supports long reads only (short-read BAM exits with code 2).
+- chr20:10–15 Mb: full trio is close to hifiasm on Hamming error (1.26% / 1.62% vs 1.20% / 0.90%) in 1 + 1 contigs (5.05 / 5.06 Mb), but trails on switch rate (1.48% / 1.19% vs 0.38% / 0.47%) and runtime. CMRG: 7.53% / 1.22% Hamming (1.69 / 1.65 Mb).
+- At 0.05% heterozygosity, full-trio separation depends on the seed and homozygous gap lengths. Noisy ~5%-error ONT-like children can emit 23%–101% extra sequence with partial mixing; full trio is recommended for HiFi-accuracy children.
+- Duo mode is experimental: clean on 3 of 6 uniform 0.10% families; other runs emit 81%–97% or up to 1.5× sequence. On real human regions it can lose sequence (mother-only on chr20:10–15 Mb emits 6.44 Mb of 10.1 Mb) or emit excess (> 1.0× to 1.5×) with higher error.
+- `--out-hap1` / `--out-hap2` without parents on short reads 2-colors contigs by homology, without long-range linkage.
