@@ -2955,7 +2955,13 @@ static inline PolishPoaStats polish_contigs_poa(
                     }
                 }
                 if (chits.empty()) continue;
-                std::sort(chits.begin(), chits.end(), [](const CHit& a, const CHit& b) { return a < b; });
+                std::sort(chits.begin(), chits.end(), [](const CHit& a, const CHit& b) {
+                    if (a.cid != b.cid) return a.cid < b.cid;
+                    if (a.rel_rc != b.rel_rc) return a.rel_rc < b.rel_rc;
+                    if (a.diag != b.diag) return a.diag < b.diag;
+                    if (a.r_pos != b.r_pos) return a.r_pos < b.r_pos;
+                    return a.c_pos < b.c_pos;
+                });
 
                 struct CCand {
                     int votes;
