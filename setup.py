@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from setuptools import setup
+from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py as _build_py
 from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
 
@@ -64,4 +64,12 @@ class PlatformWheel(_bdist_wheel):
         return ("py3", "none", plat)
 
 
-setup(cmdclass={"build_py": BuildCarinaCore, "bdist_wheel": PlatformWheel})
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self) -> bool:
+        return True
+
+
+setup(
+    distclass=BinaryDistribution,
+    cmdclass={"build_py": BuildCarinaCore, "bdist_wheel": PlatformWheel},
+)
