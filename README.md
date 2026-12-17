@@ -1,5 +1,8 @@
 # CARINA
 
+
+https://github.com/user-attachments/assets/8e872319-a225-4d9e-a840-8d3d904ec90f
+
 **Zero-tuning, haplotype-resolved *de novo* genome assembly unifying short reads, PacBio HiFi, Oxford Nanopore (ONT), and unlabeled hybrid mixtures under one C++20/OpenMP core.**
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
