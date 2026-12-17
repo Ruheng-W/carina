@@ -1006,7 +1006,8 @@ assemble_phased_string_graph(
     const std::vector<carina::MateHyperedge>& mate_edges,
     double est_insert_mean,
     double est_insert_std,
-    const PhasedGraphOptions& opts = PhasedGraphOptions()
+    const PhasedGraphOptions& opts = PhasedGraphOptions(),
+    const std::vector<double>* template_hap_llr = nullptr
 ) {
     using namespace carina;
     PhasedGraphStats stats;
@@ -2657,14 +2658,33 @@ assemble_phased_string_graph(
                 int s12 = query_spanning_support(a1, b2), s21 = query_spanning_support(a2, b1);
                 int d1 = s11 + s22, d2 = s12 + s21;
                 bool swap_pair = false;
-                if (d2 > d1) swap_pair = true;
-                else if (d1 == d2) {
-                    int ovs1 = ov_11 + ov_22, ovs2 = ov_12 + ov_21;
-                    if (ovs2 > ovs1 + 20) swap_pair = true;
-                    else if (std::abs(ovs2 - ovs1) <= 20) {
-                        bool a_ord = get_ou_seq(a1) < get_ou_seq(a2);
-                        bool b_ord = get_ou_seq(b1) < get_ou_seq(b2);
-                        if (a_ord != b_ord) swap_pair = true;
+                bool trio_paired_6e = false;
+                if (template_hap_llr != nullptr && !template_hap_llr->empty()) {
+                    auto u_llr_6e = [&](int ou) -> double {
+                        double s = 0.0; int c = 0;
+                        for (int nd : unitigs[ou >> 1].onodes) {
+                            int tid = nd >> 1;
+                            if (tid >= 0 && tid < (int)template_hap_llr->size()) { s += (*template_hap_llr)[tid]; ++c; }
+                        }
+                        return c > 0 ? (s / (double)c) : 0.0;
+                    };
+                    double da_l = u_llr_6e(a1) - u_llr_6e(a2);
+                    double db_l = u_llr_6e(b1) - u_llr_6e(b2);
+                    if (std::abs(da_l) >= 2.0 && std::abs(db_l) >= 2.0) {
+                        trio_paired_6e = true;
+                        swap_pair = (da_l * db_l < 0.0);
+                    }
+                }
+                if (!trio_paired_6e) {
+                    if (d2 > d1) swap_pair = true;
+                    else if (d1 == d2) {
+                        int ovs1 = ov_11 + ov_22, ovs2 = ov_12 + ov_21;
+                        if (ovs2 > ovs1 + 20) swap_pair = true;
+                        else if (std::abs(ovs2 - ovs1) <= 20) {
+                            bool a_ord = get_ou_seq(a1) < get_ou_seq(a2);
+                            bool b_ord = get_ou_seq(b1) < get_ou_seq(b2);
+                            if (a_ord != b_ord) swap_pair = true;
+                        }
                     }
                 }
                 if (swap_pair) std::swap(b1, b2);
@@ -2733,11 +2753,30 @@ assemble_phased_string_graph(
                 int s01 = query_spanning_support(i0, o1), s10 = query_spanning_support(i1, o0);
                 int d1 = s00 + s11, d2 = s01 + s10;
                 bool swap_o = false;
-                if (d2 > d1 && d2 >= 2) swap_o = true;
-                else if (d1 < 2 && d2 < 2) {
-                    bool i_ord = get_ou_seq(i0) < get_ou_seq(i1);
-                    bool o_ord = get_ou_seq(o0) < get_ou_seq(o1);
-                    if (i_ord != o_ord) swap_o = true;
+                bool trio_paired_6f = false;
+                if (template_hap_llr != nullptr && !template_hap_llr->empty()) {
+                    auto u_llr_6f = [&](int ou) -> double {
+                        double s = 0.0; int c = 0;
+                        for (int nd : unitigs[ou >> 1].onodes) {
+                            int tid = nd >> 1;
+                            if (tid >= 0 && tid < (int)template_hap_llr->size()) { s += (*template_hap_llr)[tid]; ++c; }
+                        }
+                        return c > 0 ? (s / (double)c) : 0.0;
+                    };
+                    double di_l = u_llr_6f(i0) - u_llr_6f(i1);
+                    double do_l = u_llr_6f(o0) - u_llr_6f(o1);
+                    if (std::abs(di_l) >= 2.0 && std::abs(do_l) >= 2.0) {
+                        trio_paired_6f = true;
+                        swap_o = (di_l * do_l < 0.0);
+                    }
+                }
+                if (!trio_paired_6f) {
+                    if (d2 > d1 && d2 >= 2) swap_o = true;
+                    else if (d1 < 2 && d2 < 2) {
+                        bool i_ord = get_ou_seq(i0) < get_ou_seq(i1);
+                        bool o_ord = get_ou_seq(o0) < get_ou_seq(o1);
+                        if (i_ord != o_ord) swap_o = true;
+                    }
                 }
                 if (swap_o) {
                     hops.push_back({h_uid, i0, i1, o1, o0, ovl_i1, ovl_o0});
@@ -3359,8 +3398,35 @@ assemble_phased_string_graph(
                             int ovl_u1 = B.ovl_ua, ovl_u2 = B.ovl_ub;
                             int ovl_1w = B.ovl_aw, ovl_2w = B.ovl_bw;
 
-                            // Read-walk cis-phasing across short homozygous bridge cur_ou!
-                            if (prev_arm1 >= 0 && prev_arm2 >= 0 && arm2 >= 0 &&
+                            // Trio/Duo hap-mer parental arm locking using mean per-template LLR (depth-invariant!):
+                            // arm1 = PATERNAL (+LLR), arm2 = MATERNAL (-LLR). Zero-marker arms have mean_llr == 0.0.
+                            bool trio_oriented = false;
+                            if (template_hap_llr != nullptr && !template_hap_llr->empty() && arm2 >= 0) {
+                                auto unitig_mean_llr = [&](int ou) -> double {
+                                    double sum = 0.0;
+                                    int cnt = 0;
+                                    for (int nd : unitigs[ou >> 1].onodes) {
+                                        int tid = nd >> 1;
+                                        if (tid >= 0 && tid < (int)template_hap_llr->size()) {
+                                            sum += (*template_hap_llr)[tid];
+                                            ++cnt;
+                                        }
+                                    }
+                                    return cnt > 0 ? (sum / (double)cnt) : 0.0;
+                                };
+                                double l1 = unitig_mean_llr(arm1);
+                                double l2 = unitig_mean_llr(arm2);
+                                if (std::abs(l1 - l2) >= 4.6) {
+                                    trio_oriented = true;
+                                    if (l2 > l1) {
+                                        std::swap(arm1, arm2);
+                                        std::swap(ovl_u1, ovl_u2);
+                                        std::swap(ovl_1w, ovl_2w);
+                                    }
+                                }
+                            }
+                            // Fallback: Read-walk cis-phasing across short homozygous bridge cur_ou!
+                            if (!trio_oriented && prev_arm1 >= 0 && prev_arm2 >= 0 && arm2 >= 0 &&
                                 (int)unitigs[cur_ou >> 1].seq.size() < max_template_bp) {
                                 int s11 = query_spanning_support(prev_arm1, arm1);
                                 int s22 = query_spanning_support(prev_arm2, arm2);

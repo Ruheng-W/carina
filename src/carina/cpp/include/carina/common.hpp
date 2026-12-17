@@ -227,7 +227,155 @@ static inline bool gz_readline(gzFile gz, std::string& line, std::vector<char>& 
     }
 }
 
+
+// Native zero-dependency BAM / uBAM reader over BGZF/zlib stream (ignores any alignment fields;
+// skips secondary/supplementary flags 0x900 so every physical read is ingested exactly once!)
+static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<std::string, std::string>>& out) {
+    gzFile gz = gzopen(path.c_str(), "rb");
+    if (!gz) return false;
+    gzbuffer(gz, 1 << 20);
+    auto read_exact = [&](void* dst, size_t n) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            int r = gzread(gz, p + got, (unsigned)std::min<size_t>(n - got, 1u << 24));
+            if (r <= 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    };
+    char magic[4];
+    if (!read_exact(magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) {
+        gzclose(gz);
+        return false;
+    }
+    uint32_t l_text = 0;
+    if (!read_exact(&l_text, 4)) { gzclose(gz); return false; }
+    if (l_text > 0) {
+        std::vector<char> hdr(l_text);
+        if (!read_exact(hdr.data(), l_text)) { gzclose(gz); return false; }
+    }
+    int32_t n_ref = 0;
+    if (!read_exact(&n_ref, 4)) { gzclose(gz); return false; }
+    for (int32_t i = 0; i < n_ref; ++i) {
+        uint32_t l_name = 0, l_ref = 0;
+        if (!read_exact(&l_name, 4)) { gzclose(gz); return false; }
+        std::vector<char> rname(l_name);
+        if (l_name > 0 && !read_exact(rname.data(), l_name)) { gzclose(gz); return false; }
+        if (!read_exact(&l_ref, 4)) { gzclose(gz); return false; }
+    }
+    static const char BAM_NT16[16] = {'=','A','C','M','G','R','S','V','T','W','Y','H','K','D','B','N'};
+    std::vector<uint8_t> rec;
+    uint32_t block_size = 0;
+    while (true) {
+        int r = gzread(gz, &block_size, 4);
+        if (r == 0) break;
+        if (r != 4) { gzclose(gz); return false; }
+        if (block_size < 32) { gzclose(gz); return false; }
+        rec.resize(block_size);
+        if (!read_exact(rec.data(), block_size)) { gzclose(gz); return false; }
+        uint8_t l_read_name = rec[8];
+        uint16_t n_cigar_op = 0;
+        uint16_t flag = 0;
+        int32_t l_seq = 0;
+        std::memcpy(&n_cigar_op, rec.data() + 12, 2);
+        std::memcpy(&flag, rec.data() + 14, 2);
+        std::memcpy(&l_seq, rec.data() + 16, 4);
+        if ((flag & 0x900u) != 0u || l_seq <= 0) continue; // skip secondary/supplementary
+        size_t seq_off = 32u + (size_t)l_read_name + 4u * (size_t)n_cigar_op;
+        size_t seq_bytes = ((size_t)l_seq + 1u) / 2u;
+        size_t qual_off = seq_off + seq_bytes;
+        if (qual_off + (size_t)l_seq > block_size) continue;
+        std::string seq((size_t)l_seq, 'A');
+        for (int32_t i = 0; i < l_seq; ++i) {
+            uint8_t b = rec[seq_off + (size_t)(i >> 1)];
+            uint8_t nibble = (i & 1) ? (b & 0x0Fu) : (b >> 4);
+            seq[(size_t)i] = BAM_NT16[nibble & 0x0Fu];
+        }
+        std::string qual((size_t)l_seq, 'I');
+        bool missing_qual = (rec[qual_off] == 0xFFu);
+        if (!missing_qual) {
+            for (int32_t i = 0; i < l_seq; ++i) {
+                uint8_t qv = rec[qual_off + (size_t)i];
+                if (qv > 93) qv = 93;
+                qual[(size_t)i] = (char)(qv + 33);
+            }
+        }
+        // If aligned reverse-strand record, reverse-complement back to original read orientation
+        if ((flag & 0x10u) != 0u && (flag & 0x4u) == 0u) {
+            seq = revcomp(seq);
+            std::reverse(qual.begin(), qual.end());
+        }
+        out.emplace_back(sanitize_seq(seq), std::move(qual));
+    }
+    int gz_err = Z_OK;
+    gzerror(gz, &gz_err);
+    bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
+    int close_rc = gzclose(gz);
+    return eof_ok && close_rc == Z_OK;
+}
+
+
+// Streaming O(1)-RAM BAM peek: checks up to max_records primary reads for any read >= long_bp
+static inline bool peek_bam_zlib(const std::string& path, size_t max_records, size_t long_bp, size_t& n_seen, bool& has_long) {
+    n_seen = 0; has_long = false;
+    gzFile gz = gzopen(path.c_str(), "rb");
+    if (!gz) return false;
+    gzbuffer(gz, 1 << 18);
+    auto read_exact = [&](void* dst, size_t n) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            int r = gzread(gz, p + got, (unsigned)std::min<size_t>(n - got, 1u << 22));
+            if (r <= 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    };
+    char magic[4];
+    if (!read_exact(magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) { gzclose(gz); return false; }
+    uint32_t l_text = 0;
+    if (!read_exact(&l_text, 4)) { gzclose(gz); return false; }
+    if (l_text > 0) { std::vector<char> hdr(l_text); if (!read_exact(hdr.data(), l_text)) { gzclose(gz); return false; } }
+    int32_t n_ref = 0;
+    if (!read_exact(&n_ref, 4)) { gzclose(gz); return false; }
+    for (int32_t i = 0; i < n_ref; ++i) {
+        uint32_t l_name = 0, l_ref = 0;
+        if (!read_exact(&l_name, 4)) { gzclose(gz); return false; }
+        std::vector<char> rname(l_name);
+        if (l_name > 0 && !read_exact(rname.data(), l_name)) { gzclose(gz); return false; }
+        if (!read_exact(&l_ref, 4)) { gzclose(gz); return false; }
+    }
+    std::vector<uint8_t> rec;
+    uint32_t block_size = 0;
+    while (n_seen < max_records) {
+        int r = gzread(gz, &block_size, 4);
+        if (r == 0) break;
+        if (r != 4 || block_size < 32) { gzclose(gz); return false; }
+        rec.resize(block_size);
+        if (!read_exact(rec.data(), block_size)) { gzclose(gz); return false; }
+        uint16_t flag = 0; int32_t l_seq = 0;
+        std::memcpy(&flag, rec.data() + 14, 2);
+        std::memcpy(&l_seq, rec.data() + 16, 4);
+        if ((flag & 0x900u) != 0u || l_seq <= 0) continue;
+        ++n_seen;
+        if ((size_t)l_seq >= long_bp) { has_long = true; break; }
+    }
+    gzclose(gz);
+    return true;
+}
+
+static inline bool is_bam_file(const std::string& path) {
+    gzFile gz = gzopen(path.c_str(), "rb");
+    if (!gz) return false;
+    char magic[4] = {0, 0, 0, 0};
+    int r = gzread(gz, magic, 4);
+    gzclose(gz);
+    return r == 4 && std::memcmp(magic, "BAM\1", 4) == 0;
+}
+
 static inline bool read_fastq_file(const std::string& path, std::vector<std::pair<std::string, std::string>>& out) {
+    if (is_bam_file(path)) return read_bam_zlib(path, out);
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) return false;
     gzbuffer(gz, 1 << 20);
