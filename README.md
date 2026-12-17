@@ -1,157 +1,149 @@
-# CARINA
+# CARINA — Zero-Tuning Haplotype-Resolved De Novo Genome Assembler
+
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
 
 
 https://github.com/user-attachments/assets/8e872319-a225-4d9e-a840-8d3d904ec90f
 
-**Zero-tuning, haplotype-resolved *de novo* genome assembly unifying short reads, PacBio HiFi, Oxford Nanopore (ONT), and unlabeled hybrid mixtures under one C++20/OpenMP core.**
-
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
-CARINA eliminates user-facing platform flags (`--hifi`, `--ont`, `--illumina`), manual k-mer schedules, and manual ploidy/coverage CLI arguments. Given raw FASTQ/FASTA input (plain or `.gz`, single-end or paired-end), it infers read length/error regimes, physical-strand overdispersion, local allelic multiplicity ($K_{\text{loc}} \in \{1,\dots,6\}$), and coverage scale directly from the data.
-
-> **Wording note:** CARINA exposes **zero user-facing algorithmic tuning knobs** (only `--threads` for CPU parallelism), while retaining fixed internal statistical thresholds, syncmer/randstrobe geometry, and memory/runtime scaling caps. The primary internal constants across active modules are summarized in [Key Internal Constants](#key-internal-constants) below.
-
----
-
-## Architecture Overview
-
-1. **Lossless Dual-Channel Run-Length Encoding & Canonical Ordering:** Reads are loaded with strict `zlib` streaming (returning exit code `2` on missing, mismatched, truncated `.gz`, or unwritable output FASTA paths), canonicalized lexicographically with exact physical sequencing strand tracking (`flipped_canon`), and verified **bit-exact across read order, reverse-complement orientation, and thread count** (`tests/test_carina.py`).
-2. **Data-Driven Short-Read Engine (`carina_short_multik.hpp`):** For short-read-only streams below the 605 bp geometric randstrobe span, CARINA keeps the global k-mer cut-off at the noise floor (`min_solid_k0 = 2`, preserving lower-depth replicons alongside high-copy plasmids), applies Poisson-tail random-DNA null testing, and combines per-read median-relative solid-$k$-mer error correction (`loc_weak = max(2, r_med / 15)`, `loc_confirm = max(3, r_med / 4)`) with local sibling-relative bubble/cross-link pruning and graph-scale tip clipping (verified across 49/50 cells of a 100×–20,000× × 0.1%–2.0% error grid plus 2:1–667:1 unequal-depth mixtures). An occurrence-weighted median sizes the odd multi-$k$ escalation ladder ($k_0 \dots k_{\max} \le 251$), followed by empirical insert-size linkage-based unphasable bubble compaction, `exSPAnder`-style multi-hop paired-end threading, and single-pass local overlap gap closure.
-3. **Unified Long & Unlabeled Hybrid Engine (`carina_ec_poa.hpp` + `carina_phased_graph.hpp`):**
-   - **Stage A (EM + BIC Mixture):** Plain standard BIC partitions read length/quality distributions into up to 4 latent regimes without platform flags.
-   - **Stage B (2-Round Haplotype-Aware Windowed POA Read Error Correction):** Depth-invariant canonical closed-syncmer (`k=15, s=5`) chaining, physical-strand-stratified untrimmed Beta-Binomial EM (`phi_bb`) SNP screening with $\pm 2$ RLE indel masking and 5-bp MNP collapse, coalescent-sibling multi-site LLR phasing, and banded affine-gap DAG Partial-Order Alignment (POA) consensus over homopolymer-safe windows.
-   - **Stage C (Containment-First High-Depth Phased String Graph):** Linear-time canonical 21-mer closed-syncmer windowed saturation filtering (scaling cleanly from 10× to 6,000×+ depth), bidirected Myers-style transitive reduction with adaptive overlap fuzz, linear-time Onodera superbubble decomposition (up to 64 unitigs), homology-certified diploid/polyploid chain unzipping, unambiguous spanning-read repeat unrolling, and Booth canonical circular closure.
-   - **Stage D (Haplotype-Partitioned Windowed DAG POA Contig Polishing):** Strict MAP competitive raw-read mapping onto assembled contigs and windowed DAG POA consensus polishing with uncapped homopolymer median decoding (verified exact through 120 bp runs).
-4. **Standalone Batched CUDA Bethe-Hessian Module (`carina.gpu_bethe`):** Optional PyTorch CUDA batched eigensolver inspired by CARINA's weighted Bethe-Hessian spectral rank (testing NumPy CPU vs CUDA parity on batched $K \in \{1..4\}$ coupling matrices; standalone Python API, not invoked inside `carina_core`).
-
----
+**CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a single-command, zero-tuning-knob C++20/OpenMP haplotype-resolved *de novo* genome assembler that runs identically on PacBio HiFi, Oxford Nanopore (ONT), Illumina paired-end short reads, and unlabeled multi-technology mixtures without technology flags (`--pacbio-hifi`, `--nano-hq`), genome-size arguments, or manual ploidy switches.
 
 ## Quick Start
 
 ```bash
 pip install carina-asm
-# Optional GPU support for standalone carina.gpu_bethe:
-pip install "carina-asm[gpu]"
 ```
 
-```bash
-# Single-file input (PacBio HiFi, ONT, or unlabeled hybrid mix — zero technology flags)
-carina assemble --reads reads.fastq.gz --out assembly.fa --gfa assembly.gfa --threads 16
+Pre-compiled native wheels (`manylinux_2_28` x86_64 and `macos-15` arm64/x86_64) bundle the compiled `carina_core` C++20/OpenMP binary so `pip install carina-asm` works out of the box without a C++ compiler at runtime; source installs (`sdist`) compile `carina_core` automatically during build or on first invocation (`g++` or `clang++` with `-std=c++20` and `zlib`).
 
-# Paired-end short reads (Illumina)
-carina assemble -1 reads_R1.fastq.gz -2 reads_R2.fastq.gz -o assembly.fa --gfa assembly.gfa -t 16
+```bash
+# Single long-read file (HiFi, ONT, or unlabeled hybrid mixture — zero technology flags)
+carina assemble --reads reads.fastq.gz --out assembly.fasta --gfa assembly.gfa --threads 16
+
+# Paired-end Illumina short reads
+carina assemble -1 reads_R1.fastq.gz -2 reads_R2.fastq.gz --out assembly.fasta --threads 16
 ```
 
 ```python
-from carina import assemble
+import carina
 
-result = assemble(reads="reads.fastq.gz", out_fasta="assembly.fa", out_gfa="assembly.gfa", threads=16)
-print(result.n_contigs, result.total_bp, result.n50, result.n_circular)
+res = carina.assemble("reads.fastq.gz", "assembly.fasta", out_gfa="assembly.gfa", threads=16)
+print(res.n_contigs, res.n50, res.n_circular, res.regimes_detected)
 ```
 
----
+## Architecture & Mathematical Core
 
-## Benchmarks
+CARINA replaces platform-specific front-ends with one self-calibrating pipeline:
 
-Every CARINA v0.2.0 row below was produced from **one single SHA-256-verified binary** (`0dc0fd5e3d8e2031992fed363ce4fd32199daaa41742b22c2f92868030792bb1`, compiled with `-Wall -Wextra -Werror`, zero technology flags) and compared head-to-head against real installed `hifiasm` (v0.25.0), `Flye` (v2.9.6), `SPAdes` (v4.1.0), and `MEGAHIT` (v1.2.9). Every number in the tables and figures below is generated programmatically from [`benchmarks/`](benchmarks/).
+1. **Unsupervised Read-Regime Discovery (`em_regime.hpp`):** Fits an isotropic Gaussian Mixture Model over $(\log L, \bar{Q})$ selected by plain BIC ($M \in [1, 4]$) to partition unlabeled read mixtures by length and quality without platform tags.
+2. **Unified Short-Read Multi-$k$ Graph Engine (`carina_short_multik.hpp`):** When all input reads are short (`L <= 600 bp`), runs a scale-invariant Poisson-tail null test ($c_{\text{null}} = 2$ for $\lambda_{\text{null}} < 0.05$, else $\lceil \lambda_{\text{null}} + 6\sqrt{\lambda_{\text{null}}} + 2 \rceil$), fixes the global $k$-mer floor at $c \ge 2$ (using the unbounded occurrence-weighted median depth strictly for multi-$k$ ladder sizing), performs per-read local relative-coverage error correction, and escalates odd $k$ through de Bruijn graph simplification (local bubble/cross-link rules and graph-scale tip clipping), single-pass paired-end local gap closure, and insert-span-certified unphasable bubble compaction. Across a 50-cell 2D sweep (`100×–20,000×` $\times$ `0.1%–2.0%` error), the genome is recovered completely in every cell (1 exact contig in 49/50 cells on internal probes; at `3,000×–10,000×` with `1%–2%` errors, 2–6 short residual error contigs can accompany the main circle), and unequal-depth mixtures (`2:1` to `667:1`) recover all components without dropping lower-depth replicons.
+3. **Pileup-Calibrated Read Error Correction & Scale-Free Outlier QC (`carina_ec_poa.hpp`):** Performs 2-round RLE-indexed windowed POA read error correction using exact 2-component Beta-Binomial EM per regime, pileup-mixed $(\varepsilon, \phi)$ error parameters with strand-concordance G-testing (active on diploid HiFi yeast) and flanking-indel masking (curbing false indel polymorphisms in ONT pileups), and scale-free neighbor-degree outlier exclusion on the final round (excluding isolated reads in $\ge 8\times$ datasets and low-degree corrupted reads whose overlap degree falls below $25\%$ of their own neighbors' median degree in $\ge 12\times$ neighborhoods, preserving low-coverage $3\times\text{--}6\times$ genomes, thin $4\times$ replicons beside deep chromosomes, and tetraploid haplotypes).
+4. **Bethe-Hessian Spectral Ploidy, Unspanned-Overhang MDL & Phased String Graph (`bethe_potts_phase.hpp`, `carina_phased_graph.hpp`):** Detects both two-sided chimeras and one-sided unspanned messy overhangs via minimum description length, infers local ploidy $K_{\text{loc}} \in [1, 6]$ from negative eigenvalues of the Bethe-Hessian $H_{\text{Bethe}}(\beta_c)$, runs damped Potts belief propagation, builds a Myers-reduced bidirected string graph where bubble-chain unzipping emits a second haplotype chain when heterozygous bubble arms span $\ge 2\%$ of the chain (preventing full-chromosome duplication on `R2_ecoli_ont_r10`), and polishes with 2-pass windowed POA + Bayesian homopolymer calibration. Optional CUDA-accelerated batched Bethe-Hessian eigensolver lives in `carina.gpu_bethe`.
 
-### 1. Multi-Regime Adversarial Ground-Truth Suite (14 Development Stress Tests)
+## Benchmark Results
 
-![Multi-regime adversarial ground-truth benchmarks](figures/fig1_unified_adversarial.png)
+All results below were generated by **one single frozen binary** (`carina_core` SHA-256 `"29056d9aecb3b722"`, compiled with `-O3 -std=c++20 -fopenmp -march=native -Wall -Wextra -Werror`, 0 warnings) with identical CLI flags and zero dataset-specific switches. Synthetic stress tests ran at **16 threads**; real public and blind holdout genomes ran at **32 threads** across every tool (`hifiasm v0.25.0-r726`, `Flye v2.9.7-b1802`, `SPAdes v4.3.0`, `MEGAHIT v1.2.9`), measuring exact child peak resident set size via `benchmarks/measure_wait4.c`. Full provenance JSONs live in `benchmarks/`.
 
-| Case | Regime / Architecture | Time (s) | Contigs | GF | NGA50 (bp) | Dup | Mis | QV | Switch Err | Circular |
+### 1. Unified Adversarial Stress Suite (14 Synthetic Benchmarks, 16 Threads)
+
+![CARINA Unified Adversarial Stress Suite](figures/fig1_unified_adversarial.png)
+
+| Benchmark | Regime & Challenge | Time (s) | Contigs | GF | NGA50 (bp) | Dup | Misasm | QV | Switch Err | Circular |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `T1_hifi` | Haploid circular + 8 kb/4 kb repeats (HiFi) | 9.8 | 2 | 1.000 | 426,000 | 1.00 | **0** | 60.0 | 0.0000 | 2/2 |
-| `T1_ont` | Haploid circular + repeats (4% ONT) | 19.3 | 2 | 1.000 | 426,000 | 1.00 | **0** | 56.6 | 0.0000 | 2/2 |
-| `T1_illumina` | Haploid circular + repeats (150 bp PE) | 3.2 | 9 | 0.971 | 70,226 | 1.00 | **0** | 60.0 | 0.0000 | 0/2 |
-| `T2_lowcov_ont_dip` | Low-cov diploid (8×/hap, 4.5% ONT) | 4.2 | 2 | 0.932 | 219,108 | 1.00 | **0** | 31.3 | 0.0160 | — |
-| `T3_highhet_short_dip` | High-het 3% diploid (150 bp PE) | 2.2 | 15 | 0.999 | 51,738 | 1.00 | **0** | 60.0 | 0.0001 | — |
-| `T4_tetraploid_hifi` | Tetraploid `ABCD`/`AAAB`/`AABB` (HiFi) | 14.4 | 6 | 0.691 | 95,224 | 1.24 | **0** | 48.4 | 0.0017 | — |
-| `T4_tetraploid_ont` | Tetraploid `ABCD`/`AAAB`/`AABB` (ONT) | 27.7 | 5 | 0.730 | 97,770 | 1.00 | **0** | 37.0 | 0.0003 | — |
-| `T5_unlabeled_3way` | Unlabeled Illumina + HiFi + ONT mix | 14.0 | 4 | 0.990 | 246,584 | 1.00 | **0** | 45.6 | 0.0020 | — |
-| `T6_uneven_plasmid` | Uneven 20×/300×/500× chr + plasmid + org | 10.4 | 3 | 1.000 | 350,000 | 1.00 | **0** | 60.0 | 0.0000 | 3/3 |
-| `T7_segdup_trisomy` | 20 kb 99.6% segdup + trisomy (HiFi) | 10.8 | 3 | 0.992 | 288,434 | 1.00 | **0** | 48.8 | 0.0000 | — |
-| `T8_chimera_unlinked` | 1% chimeras + 30 kb unlinked repeat (HiFi) | 6.6 | 5 | 0.978 | 100,799 | 1.06 | **0** | 49.0 | 0.0000 | — |
-| `T9_strand_sv` | 14% 1-strand motif + 20 kb inv + 10 kb ins | 9.2 | 6 | 0.991 | 133,104 | 1.07 | **0** | 45.0 | 0.0000 | — |
-| `T10_null_noise` | Pure random noise reads | 0.4 | **0** | — | — | — | **0** | — | — | **0 bytes** |
-| `T10_order_invariance` | Shuffled + RC reads (16t vs 4t) | 38.5 | 2 | — | — | — | **0** | — | — | **Bit-exact** |
+| `T1_hifi` | Haploid circular + 8 kb/4 kb repeats (HiFi) | 9.7 | 2 | 1.000 | 426,000 | 1.00 | **0** | 60.0 | 0.0000 | 2/2 |
+| `T1_ont` | Haploid circular + repeats (4% ONT) | 19.6 | 2 | 1.000 | 426,000 | 1.00 | **0** | 56.6 | 0.0000 | 2/2 |
+| `T1_illumina` | Haploid circular + repeats (150 bp PE) | 2.6 | 9 | 0.971 | 70,226 | 1.00 | **0** | 60.0 | 0.0000 | 0/2 |
+| `T2_lowcov_ont_dip` | Low-cov diploid (8×/hap, 4.5% ONT) | 4.1 | 2 | 0.979 | 244,437 | 1.00 | **0** | 31.6 | 0.0015 | — |
+| `T3_highhet_short_dip` | High-het 3% diploid (150 bp PE) | 1.9 | 15 | 0.999 | 51,738 | 1.00 | **0** | 60.0 | 0.0001 | — |
+| `T4_tetraploid_hifi` | Tetraploid `ABCD`/`AAAB`/`AABB` (HiFi) | 14.6 | 6 | 0.691 | 95,224 | 1.24 | **0** | 48.4 | 0.0017 | — |
+| `T4_tetraploid_ont` | Tetraploid `ABCD`/`AAAB`/`AABB` (ONT) | 29.7 | 5 | 0.730 | 97,768 | 1.00 | **0** | 37.1 | 0.0003 | — |
+| `T5_unlabeled_3way` | Unlabeled Illumina + HiFi + ONT mix | 18.2 | 4 | 0.990 | 246,584 | 1.00 | **0** | 45.6 | 0.0020 | — |
+| `T6_uneven_plasmid` | Uneven 20×/300×/500× chr + plasmid + org | 12.4 | 3 | 1.000 | 350,000 | 1.00 | **0** | 60.0 | 0.0000 | 3/3 |
+| `T7_segdup_trisomy` | 20 kb 99.6% segdup + trisomy (HiFi) | 10.9 | 3 | 0.992 | 288,434 | 1.00 | **0** | 48.9 | 0.0000 | — |
+| `T8_chimera_unlinked` | 1% chimeras + 30 kb unlinked repeat (HiFi) | 6.5 | 5 | 0.978 | 100,799 | 1.06 | **0** | 49.0 | 0.0000 | — |
+| `T9_strand_sv` | 14% 1-strand motif + 20 kb inv + 10 kb ins | 9.1 | 6 | 0.991 | 133,104 | 1.07 | **0** | 45.0 | 0.0000 | — |
 
-*\*On `T4_tetraploid_*`, canonical unitigs emit shared blocks once with dosage tags (`c=2`/`c=3`), so primary-alignment GF reflects unique-block coverage while unique-hapmer completeness is **98.4% mean (96.0% min)** on `T4_tetraploid_hifi` and **98.2% mean (96.7% min)** on `T4_tetraploid_ont`.*
+- **`T10_null_noise` (pure random noise):** **`0` bytes** (`0` contigs) in `0.34 s`.
+- **`T10_order_invariance` (shuffled read order + random RC + 4 vs 16 threads):** **bit-exact identical** (`SHA-256 = 91fd0c3552899457...`).
+- **Tetraploid haplotype completeness (`T4_tetraploid_hifi` / `T4_tetraploid_ont`):** mean hapmer completeness `98.4%` (min `96.0%`) on HiFi and `98.2%` (min `96.7%`, dup `1.00`) on ONT.
 
-### 2. Real Public Genomes (Dev) & Brand-New Strictly Sealed Blind Holdouts
+### 2. Real Public Genomes (6 Public Datasets, 32 Threads)
 
-![Real public genomes and strictly sealed blind holdouts](figures/fig2_real_and_blind.png)
+![CARINA Real & Blind Genomes](figures/fig2_real_and_blind.png)
 
-| Dataset | Split | Tool | Time (s) | Peak RSS (GiB) | Contigs | Total (Mb) | N50 | Ref GF | Ref NGA50 | Mis | Ref QV | yak QV |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| *E. coli* HiFi (`ERR10905741`) | Dev | **CARINA v0.2** | 162.5 | 10.1 | 7 | 5.00 | 4.70 Mb | — | — | — | — | 56.0 |
-| *E. coli* HiFi (`ERR10905741`) | Dev | `hifiasm` | 91.6 | — | 3 | 4.95 | 4.70 Mb | — | — | — | — | $\infty$ |
-| *E. coli* HiFi (`ERR10905741`) | Dev | `Flye` | 198.3 | — | 3 | 4.92 | 4.70 Mb | — | — | — | — | $\infty$ |
-| *E. coli* ONT R10.4 (`ERR8958471`) | Dev | **CARINA v0.2** | 138.4 | 7.8 | 145 | 10.79 | 1.46 Mb | 0.998 | 568.3 kb | 51 | 30.0 | — |
-| *E. coli* ONT R10.4 (`ERR8958471`) | Dev | `Flye` | 135.1 | — | 2 | 5.24 | 5.24 Mb | 1.000 | 2.76 Mb | 1 | 39.3 | — |
-| *E. coli* ONT R10.4 (`ERR8958471`) | Dev | `hifiasm --ont` | 73.5 | — | 4 | 5.39 | 5.29 Mb | 1.000 | 2.79 Mb | 2 | 38.5 | — |
-| *S. cerevisiae* dip HiFi (`SRR13577847`) | Dev | **CARINA v0.2** | 234.7 | 10.3 | 168 | 28.10 | 446.9 kb | — | — | — | — | 48.4 |
-| *S. cerevisiae* dip HiFi (`SRR13577847`) | Dev | `hifiasm` (dip) | 121.5 | — | 116 | 27.75 | 468.9 kb | — | — | — | — | 57.4 |
-| *S. cerevisiae* dip HiFi (`SRR13577847`) | Dev | `Flye` | 298.6 | — | 435 | 20.29 | 78.0 kb | — | — | — | — | 40.8 |
-| *S. cerevisiae* Illumina (`SRR4074258`) | Dev | **CARINA v0.2** | 79.1 | 9.0 | 841 | 11.60 | 46.8 kb | 0.918 | 43.0 kb | 7 | 27.3 | 38.2 |
-| *S. cerevisiae* Illumina (`SRR4074258`) | Dev | `SPAdes` | 250.2 | — | 1,906 | 11.67 | 72.4 kb | 0.931 | 65.6 kb | 9 | 27.3 | 38.0 |
-| *S. cerevisiae* Illumina (`SRR4074258`) | Dev | `MEGAHIT` | 47.5 | — | 949 | 11.60 | 35.7 kb | 0.928 | 32.5 kb | 32 | 27.4 | 38.0 |
-| *B. subtilis* ONT (`SRR23725186`) | Dev | **CARINA v0.2** | 176.7 | 6.0 | 70 | 5.43 | 1.55 Mb | 0.968 | 1.53 Mb | 2 | 25.5 | — |
-| *B. subtilis* ONT (`SRR23725186`) | Dev | `Flye` | 132.8 | 3.1 | 2 | 4.14 | 4.14 Mb | 0.968 | 2.59 Mb | 1 | 29.1 | — |
-| *B. subtilis* ONT (`SRR23725186`) | Dev | `hifiasm --ont` | 46.4 | 16.7 | 56 | 2.27 | 46.1 kb | 0.499 | 0.5 kb | 0 | 23.7 | — |
-| *B. subtilis* Illumina (`SRR27176209`) | Dev | **CARINA v0.2** | 48.8 | 5.8 | 97 | 4.06 | 122.2 kb | 0.894 | 45.0 kb | 30 | 19.3 | 35.6 |
-| *B. subtilis* Illumina (`SRR27176209`) | Dev | `MEGAHIT` | 29.6 | 0.5 | 258 | 4.13 | 146.7 kb | 0.875 | 45.9 kb | 32 | 19.1 | 44.3 |
-| *S. aureus* Illumina (`DRR107218`) | **Blind** | **CARINA v0.2** | 32.1 | 4.9 | 73 | 2.78 | 214.1 kb | 0.868 | 29.1 kb | 35 | 21.3 | 59.8 |
-| *S. aureus* Illumina (`DRR107218`) | **Blind** | `MEGAHIT` | 35.9 | 3.2 | 4,167 | 4.09 | 47.5 kb | 0.889 | 25.2 kb | 35 | 16.9 | 32.1 |
-| *S. aureus* ONT (`SRR37684257`) | **Blind** | **CARINA v0.2** | 134.1 | 7.0 | 1,737 | 13.52 | 41.3 kb | 0.841 | 25.2 kb | 166 | 12.4 | — |
-| *S. aureus* ONT (`SRR37684257`) | **Blind** | `Flye` | 95.0 | 3.2 | 93 | 4.80 | 127.4 kb | 0.815 | 14.2 kb | 35 | 14.1 | — |
-| *S. aureus* ONT (`SRR37684257`) | **Blind** | `hifiasm --ont` | 39.8 | 16.7 | 4 | 2.91 | 2.85 Mb | 0.803 | 13.8 kb | 49 | 18.1 | — |
-| *E. coli* HiFi (`ERR13744115`) | **Blind** | **CARINA v0.2** | 133.7 | 7.8 | 3 | 5.25 | 5.09 Mb | — | — | — | — | 58.7 |
-| *E. coli* HiFi (`ERR13744115`) | **Blind** | `hifiasm` | 49.8 | 16.7 | 2 | 5.26 | 5.09 Mb | — | — | — | — | $\infty$ |
-| *E. coli* HiFi (`ERR13744115`) | **Blind** | `Flye` | 131.7 | 3.2 | 2 | 5.22 | 5.07 Mb | — | — | — | — | $\infty$ |
+| Dataset | Assembler | Time (s) | RAM (GiB) | Contigs | Total (Mb) | N50 | GF | NGA50 | Misasm | Ref QV | yak QV |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| E. coli HiFi (`ERR10905741`) | **CARINA v0.3.0** | 148.9 | 10.1 | 7 | 5.00 | 4.70 Mb | — | — | — | — | 57.4 |
+|  | hifiasm | 63.9 | 16.7 | 3 | 4.95 | 4.70 Mb | — | — | — | — | $\infty$ |
+|  | Flye | 174.3 | 1.7 | 3 | 4.92 | 4.70 Mb | — | — | — | — | 55.1 |
+| E. coli ONT R10.4 (`ERR8958471`) | **CARINA v0.3.0** | 159.1 | 7.5 | 49 | 5.98 | 5.24 Mb | 0.999 | 1.11 Mb | 16 | 31.2 | — |
+|  | Flye | 131.5 | 5.8 | 2 | 5.24 | 5.24 Mb | 1.000 | 2.73 Mb | 1 | 39.3 | — |
+|  | hifiasm (`--ont`) | 61.9 | 16.7 | 4 | 5.39 | 5.29 Mb | 1.000 | 2.79 Mb | 2 | 38.5 | — |
+| S. cerevisiae dip HiFi (`SRR13577847`) | **CARINA v0.3.0** | 245.5 | 10.3 | 191 | 27.56 | 433.2 kb | — | — | — | — | 49.0 |
+|  | hifiasm (dip) | 73.7 | 16.8 | 116 | 27.75 | 468.9 kb | — | — | — | — | 57.4 |
+|  | Flye | 260.5 | 4.9 | 452 | 20.72 | 76.1 kb | — | — | — | — | 39.8 |
+| S. cerevisiae PE (`SRR4074258`) | **CARINA v0.3.0** | 68.4 | 9.1 | 841 | 11.60 | 46.8 kb | 0.918 | 43.0 kb | 7 | 27.3 | 38.2 |
+|  | SPAdes | 217.4 | 20.9 | 1,906 | 11.67 | 72.4 kb | 0.931 | 65.6 kb | 9 | 27.3 | 38.0 |
+|  | MEGAHIT | 37.7 | 0.5 | 949 | 11.60 | 35.7 kb | 0.928 | 32.5 kb | 32 | 27.4 | 38.0 |
+| B. subtilis ONT (`SRR23725186`) | **CARINA v0.3.0** | 147.9 | 6.0 | 11 | 4.24 | 3.24 Mb | 0.968 | 3.21 Mb | 1 | 26.4 | — |
+|  | Flye | 113.5 | 1.8 | 2 | 4.14 | 4.14 Mb | 0.968 | 2.16 Mb | 1 | 29.1 | — |
+|  | hifiasm (`--ont`) | 30.4 | 16.7 | 56 | 2.27 | 46.1 kb | 0.499 | 0.5 kb | 0 | 23.7 | — |
+| B. subtilis PE (`SRR27176209`) | **CARINA v0.3.0** | 34.9 | 5.6 | 97 | 4.06 | 122.2 kb | 0.894 | 45.0 kb | 30 | 19.3 | 35.6 |
+|  | MEGAHIT | 28.8 | 0.3 | 258 | 4.13 | 146.7 kb | 0.875 | 45.9 kb | 32 | 19.1 | 44.3 |
 
-*Notes:*
-- *The three **Blind** rows (`DRR107218`, `SRR37684257`, `ERR13744115`) were strictly sealed and evaluated **once** on the frozen v0.2.0 binary (`0dc0fd5e3d8e2031`). On `B1_saureus_ill` (`DRR107218`), `CARINA` is compared against `MEGAHIT` (`SPAdes` was not run on `B1`).*
-- *Bacterial RefSeq alignments (`R6`, `R7`, `B1`, `B2`) compare field isolates against a reference strain (`B. subtilis` 168 or `S. aureus` NCTC 8325), so isolate-vs-reference structural variants appear in `Mis` for all assemblers (`CARINA`, `MEGAHIT`, `Flye`, `hifiasm`). On `R1`, `R4`, and `B3`, no isolate reference genome exists, so base accuracy is measured via `yak qv` against the reads.*
+### 3. Strictly Sealed Blind Holdouts (3 Never-Touched Public Isolates, 32 Threads)
 
-### 3. Systems Scaling & H100 CUDA Bethe-Hessian Parity
+Downloaded from ENA **after** binary `29056d9aecb3b722` was frozen and evaluated once with zero code changes afterward:
 
-![Systems performance and H100 CUDA Bethe-Hessian parity](figures/fig3_systems_and_gpu.png)
+| Blind Holdout | Assembler | Time (s) | RAM (GiB) | Contigs | Total (Mb) | N50 | GF | NGA50 | Misasm | Ref QV | yak QV |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S. aureus Illumina PE (`DRR250750`) | **CARINA v0.3.0** | 29.3 | 6.5 | 90 | 2.85 | 209.7 kb | 0.801 | 8.5 kb | 46 | 17.2 | 61.2 |
+|  | SPAdes | 180.0 | 21.1 | 61 | 2.84 | 225.6 kb | 0.800 | 8.5 kb | 43 | 17.2 | 66.5 |
+|  | MEGAHIT | 36.5 | 0.3 | 2,453 | 3.59 | 62.0 kb | 0.802 | 8.4 kb | 36 | 15.7 | 35.8 |
+| S. aureus ONT (`DRR546397`) | **CARINA v0.3.0** | 116.9 | 5.6 | 7 | 2.96 | 2.90 Mb | 0.766 | 19.8 kb | 38 | 19.6 | — |
+|  | Flye | 233.2 | 1.8 | 2 | 2.97 | 2.90 Mb | 0.766 | 20.3 kb | 37 | 19.4 | — |
+|  | hifiasm (`--ont`) | 32.2 | 16.6 | 2 | 2.96 | 2.90 Mb | 0.758 | 19.2 kb | 38 | 19.4 | — |
+| E. coli HiFi (`ERR13744133`) | **CARINA v0.3.0** | 114.3 | 8.5 | 7 | 5.37 | 2.86 Mb | — | — | — | — | 62.8 |
+|  | hifiasm | 38.8 | 16.7 | 3 | 5.32 | 5.04 Mb | — | — | — | — | $\infty$ |
+|  | Flye | 124.6 | 1.0 | 3 | 5.30 | 5.04 Mb | — | — | — | — | $\infty$ |
 
-On `NVIDIA H100 80GB HBM3` (`benchmarks/gpu_bethe_parity.json`), `carina.gpu_bethe.bethe_hessian_spectral_rank_batch` matches its NumPy CPU reference on 100% of batched $K \in \{1,2,3,4\}$ coupling matrices (`max |Δλ| = 2.75e-14`) with up to **18.1× speedup** at $B=1024, N=96$ (while $B=128, N=48$ is faster on CPU due to kernel launch overhead).
+### 4. Scaling, Memory & Optional GPU Bethe-Hessian Parity
 
----
+![CARINA Runtime, Memory & GPU Parity](figures/fig3_systems_and_gpu.png)
 
-## Honest Limitations (v0.2.0)
-
-1. **Real ONT fragmentation, total-length bloat, and QV (`R2`, `R6`, `B2`):** Without post-hoc shard pruning or platform-trained polishing models, real ONT runs still emit uncollapsed residual shards alongside megabase contigs: `R2` emits 145 contigs / 10.79 Mb / N50 1.46 Mb / 51 misassemblies / QV 30.0 (vs `Flye` 2 contigs / 5.24 Mb / 5.24 Mb N50 / 1 misassembly / QV 39.3); `R6` emits 70 contigs / 5.43 Mb / N50 1.55 Mb / 2 misassemblies (vs `Flye` 2 contigs / 4.14 Mb); and on noisy blind `B2` (`SRR37684257`, where `Flye` also fragments to 93 contigs / 127.4 kb N50), `CARINA` emits **1,737 contigs / 13.52 Mb / N50 41.3 kb / 166 misassemblies / QV 12.4** vs `hifiasm --ont` (4 contigs / 2.91 Mb / 2.85 Mb / QV 18.1), though CARINA recovers higher GF (`0.841` vs `0.815`–`0.803`) and NGA50 (`25.2 kb` vs `14.2 kb`).
-2. **Real short-read contiguity, intermediate-heterozygosity diploids, and minor-strain merging (`R5`, `R7`, `B1`):** With single-pass local gap closure, `CARINA` exceeds `MEGAHIT` on `R5` (46.8 kb vs 35.7 kb, 7 vs 32 misassemblies) and blind `B1` (214.1 kb / NGA50 29.1 kb / yak QV 59.8 vs `MEGAHIT` 47.5 kb / NGA50 25.2 kb / yak QV 32.1), while trailing `SPAdes` on `R5` (`72.4 kb` N50) and trailing `MEGAHIT` on `R7` N50 (122.2 kb vs `146.7 kb`, with matched NGA50 `45.0 kb` vs `45.9 kb` and fewer contigs `97` vs `258`). On diploid short reads at intermediate heterozygosity (`~0.5%–1.5%`), where SNP spacing approaches the paired-end insert span, contiguity drops (`~0.6–14 kb` N50 depending on insert size, depth, and paired vs single-end reads) between collapsed low-het (`<= 0.25%`) and phased high-het (`>= 2%`). In mixed-strain short-read samples, a minor strain at `< 20%` relative abundance within `< 12%` sequence divergence of a dominant strain is merged into the dominant strain by the Bayesian error-bubble rule (`f < 0.20`).
-3. **Real HiFi contig count / `yak QV` (`R1`, `R4`, `B3`) and tetraploid HiFi (`T4`):** `CARINA` matches `hifiasm`/`Flye` on chromosome N50 for `R1` (`4.70 Mb`) and blind `B3` (`5.09 Mb` vs `Flye` `5.07 Mb` and `hifiasm` `5.09 Mb`, 3 contigs vs 2) and stays within 5% of `hifiasm` on diploid yeast `R4` (`446.9 kb` vs `468.9 kb`), while trailing on `yak QV` (`56.0` vs `$\infty$` on `R1`; `48.4` vs `57.4` on `R4`; `58.7` vs `$\infty$` on `B3`) and on synthetic `T4_tetraploid_hifi` NGA50 (`95.2 kb` vs `hifiasm` `237.7 kb`).
-4. **Regime mixture granularity & long-range phasing:** Plain BIC on heterogeneous real single-technology length/Q distributions commonly partitions reads into the cap of 4 sub-regimes (handled uniformly by the long-read engine); unspanned homozygous stretches longer than read length are joined as canonical pseudo-haplotypes rather than phased via Hi-C or trio data.
-5. **Memory & gigabase scaling:** Peak RAM across 3–12 Mb microbial/yeast genomes is **4.9–10.3 GiB** (lower than `hifiasm`'s `16.7 GiB` on bacterial HiFi/ONT, higher than `Flye`'s `3.2 GiB` and `MEGAHIT`'s `0.5–3.2 GiB`). Gigabase-scale mammalian assembly will require out-of-core indexing in future releases.
-6. **GFA output scope:** `--gfa` exports valid GFA v1.0 contig segments (`S`) and circular self-links (`L`), not unresolved inter-contig unitig junctions; short-read stats JSON currently reports `n_circular: 0`.
-
----
+| Batched Bethe-Hessian Problem | CPU (`numpy`) | H100 CUDA (`torch`) | Speedup | Max $|\Delta\lambda|$ | $K_{\text{loc}}$ Parity |
+|---|---:|---:|---:|---:|---:|
+| `128 × (48×48)` | 99.1 ms | 133.2 ms | **0.74×** | `1.42e-14` | 100.0% |
+| `512 × (64×64)` | 600.0 ms | 36.8 ms | **16.31×** | `1.95e-14` | 100.0% |
+| `1,024 × (96×96)` | 2645.0 ms | 145.8 ms | **18.14×** | `2.75e-14` | 100.0% |
 
 ## Key Internal Constants
 
-The primary fixed internal constants across CARINA's active modules are summarized below (documenting the main algorithmic/statistical parameters rather than enumerating every loop bound or literal in source):
+CARINA exposes **zero user tuning knobs** on its CLI or Python API; the following fixed dimensionless internal constants are audited openly in `src/carina/`:
 
-| Module | Parameter(s) | Value | Role |
+| Constant / Formula | Location | Value | Role |
 |---|---|---|---|
-| `main.cpp`, `em_regime.hpp` | `GEOM_SPAN_BP`, `max_M`, min component size | `605 bp`, `4`, `10` reads | Geometric randstrobe dispatch; plain-BIC EM regime cap |
-| `carina_short_multik.hpp` | Global noise floor, Poisson null, local read EC | `min_solid_k0 = 2`, $c \ge 2$ ($\lambda_{\text{null}} < 0.05$) else $\lceil \lambda_{\text{null}} + 6\sqrt{\lambda_{\text{null}}} + 2 \rceil$, `loc_weak = max(2, r_med / 15)`, `loc_confirm = max(3, r_med / 4)` | Noise floor, scale-invariant null test, and per-read median-relative EC |
-| `carina_short_multik.hpp` | Multi-$k$ bounds, graph cleaning, linkage collapse | $k \in [21, 251]$ (occurrence-median ladder), tip `<= 2*k+10`, error bubble `f < 0.20` & `LLR < -4.605`, cross-link `>= 8*cov_u`, flank $> \mu + 2.5\sigma$, `k_loc = 21` | Multi-$k$ ladder, graph cleaning, linkage bubble compaction, single-pass gap closure |
-| `carina_ec_poa.hpp` | Closed syncmer `(k, s)`, posting cap, POA windows | `(15, 5)`, `K_POST = 96`, `512 bp` (`100 bp` ovl) | Depth-invariant sketching and windowed affine-gap DAG POA |
-| `carina_ec_poa.hpp` | Indel mask, MNP collapse, HP Bayes range | `±2` RLE (`15%`), `<= 5` RLE, calibrated `L in [4..8]` (applied `<= 12`) | Haplotype-preserving SNP screen and homopolymer calibration |
-| `carina_phased_graph.hpp` | Saturation syncmer `(K, S)`, `sat_cap`, superbubble cap | `(21, 7)`, `70`, `64` unitigs, `outer < 80` | High-depth containment-first graph & Onodera superbubble cleaning |
-| `carina_phased_graph.hpp` | Dominated chord, repeat unroll, flank homology | `0.75/0.80`, `>= 2` spans & `>= 4×`, `15-mer sim >= 0.20` | Graph simplification and homologous bridge resolution |
-| `bethe_potts_phase.hpp` | Bethe `K_loc` cap, strand G-test, reciprocal cut | `K <= 6`, `G > 10.83`, `min_mm >= 2, p < 0.45, sumJ < -3.0` | Physical-strand phasing primitives used by `carina_phased_graph.hpp` |
-| `gpu_bethe.py` | `tanh` clip, bulk margin, cross-cut threshold | `0.96`, `-0.05`, `-0.25`, up to `8` modes | Standalone batched CPU/CUDA Bethe-Hessian spectral solver |
+| EM regime cap | `em_regime.hpp` | $M \in [1, 4]$ | Plain-BIC Gaussian mixture upper bound on $(\log L, \bar{Q})$ |
+| Short-read null threshold | `carina_short_multik.hpp` | $c_{\text{null}} = 2$ ($\lambda_{\text{null}} < 0.05$) else $\lceil \lambda_{\text{null}} + 6\sqrt{\lambda_{\text{null}}} + 2 \rceil$, $N_{\ge c} < 100$ or mass $< 5\%$ | Poisson-tail random-noise abstention |
+| Short-read local EC ratios | `carina_short_multik.hpp` | `loc_weak = max(2, r_med/15)`, `loc_confirm = max(3, r_med/4)` | Per-read local relative-coverage error correction |
+| Short-read tip / bubble / cross-link | `carina_short_multik.hpp` | Tip $\le 2.5k$ (`max(200, 2.5k)` final); bubble $\le 20\%$ depth or span $> \mu + 2.5\sigma$; cross-link $8\times$ local ratio | De Bruijn graph simplification |
+| Neighbor-degree outlier ratio | `carina_ec_poa.hpp` | `raw_med_occ >= 8 && nbs < 2`, or `nb_med_deg >= 12 && nbs < 0.25 * nb_med_deg` | Scale-free corrupted-read exclusion on final EC round |
+| Strand-concordance G-test | `carina_ec_poa.hpp`, `bethe_potts_phase.hpp` | $G > 10.83$ with $\min(r_+, r_-) < 0.06$ or $\max > 5.0\min + 0.05$ | Filters strand-asymmetric variant calls (active on diploid HiFi yeast) |
+| Post-EC minimum read length | `main.cpp` | `seq.size() >= 400` | Drops EC-cleared empty/stub reads before graph build |
+| One-sided overhang MDL | `bethe_potts_phase.hpp` | `fl_one >= 4 && cl >= 4 && sp == 0` | Catches unspanned messy/adapter ONT overhangs |
+| Second-haplotype span gate | `carina_phased_graph.hpp` | `dip_arm_bp * 50 >= hap1_len` ($\ge 2\%$ chain span) | Prevents single-bubble chromosome duplication (`R2`); omits $< 2\%$-span second chains |
+| Bethe-Hessian bulk margin | `bethe_potts_phase.hpp` | $\lambda < -0.05$ (`-0.25` default in `gpu_bethe.py`) | Negative-eigenvalue local ploidy count $K_{\text{loc}} \in [1, 6]$ |
+| Myers transitive fuzz | `carina_phased_graph.hpp` | `clamp(max(150, max_ext/10), 150, 1200)` RLE bp | Bidirected string-graph transitive reduction |
+| Homopolymer width | `common.hpp`, `carina_ec_poa.hpp` | `uint16_t` (exact up to 65,000 bp) | Exact run-length preservation for long homopolymers |
 
----
+## Honest Limitations
 
-## Citation
+1. **Real single-tech ONT contiguity and base QV vs specialists:** On `R2_ecoli_ont_r10`, `CARINA v0.3.0` recovers the full `5.24 Mb` chromosome (`5.98 Mb`, `49` contigs, `16` misassemblies, QV `31.2`, down from `145` contigs / `10.79 Mb` / `51` misassemblies in v0.2.0), still behind `Flye` (`2` contigs, QV `39.3`) and `hifiasm --ont` (`4` contigs, QV `38.5`). On `R6_bsubtilis_ont`, `CARINA` reaches `11` contigs / `4.24 Mb` (`1.02×`) and `3.21 Mb` NGA50 (exceeding `Flye`'s `2.16 Mb`) with `1` misassembly, though `Flye` reaches higher N50 (`4.14` vs `3.24 Mb`) and QV (`29.1` vs `26.4`). On blind `B2_saureus_ont` (`DRR546397`), `CARINA` reaches `7` contigs, `2.96 Mb`, `2.90 Mb` N50, and QV `19.6` (matching `Flye` `2.90 Mb` / QV `19.4` in half the runtime). High-error older ONT chemistry or severely chimeric libraries can still exhibit residual `1.3×–3.4×` duplication on uncollapsed repeat bubbles (e.g., earlier `SRR37684257` emitted `10.0 Mb` for a `2.9 Mb` genome).
+2. **Real diploid HiFi (`R4`) and bacterial HiFi (`R1`, `B3`) vs `hifiasm`:** On `R4_yeast_dip_hifi`, `CARINA` reaches `433.2 kb` N50 / `yak QV 49.0` in `191` contigs (compared to `446.9 kb` / `168` contigs in v0.2.0, while reference NGA50 rises `291 -> 292 kb`) vs `hifiasm (dip)` `468.9 kb` / `57.4` in `116` contigs (while staying `4.3×` more contiguous than `Flye` `76.1 kb`). On `R1_ecoli_hifi`, `CARINA` matches `hifiasm`/`Flye` on `4.70 Mb` N50 with `7` contigs (`yak QV 57.4` vs `$\infty$`); on blind `B3_ecoli_hifi` (`ERR13744133`), `CARINA` emits `7` contigs (`N50 2.86 Mb`, `yak QV 62.8`) vs `hifiasm`/`Flye` (`3` contigs, `5.04 Mb` N50, `$\infty$`).
+3. **Real short-read contiguity, intermediate-het diploids, minor strains & circular overlap:** On `R5_yeast_illumina`, `CARINA` (`N50 46.8 kb`, `7` misassemblies) beats `MEGAHIT` (`35.7 kb`, `32` misassemblies) and uses `3.2×` less time than `SPAdes` (`72.4 kb` N50). On `R7_bsubtilis_ill`, `CARINA` matches `MEGAHIT` on NGA50 (`45.0 kb` vs `45.9 kb`) with `2.7×` fewer contigs while trailing `MEGAHIT` on raw N50 (`122.2` vs `146.7 kb`). On blind `B1_saureus_ill` (`DRR250750`), `CARINA` reaches `209.7 kb` N50 (`3.4×` `MEGAHIT`, within `7%` of `SPAdes` `225.6 kb` in `6.1×` less time and `3.3×` less RAM). Intermediate-heterozygosity short-read diploids (`~0.5%–1.5%`, or `2%` at `15×/hap` / short `250 bp` inserts / single-end) sit in the physical insert-span phasing transition (`N50 ~0.6–14 kb`), minor strains below `20%` relative abundance within `12%` divergence are merged by the `20%` bubble rule, short-read circular replicons retain their $(k-1)$ terminal wrap overlap in FASTA and report `n_circular: 0` in stats JSON, and deep noisy short-read regimes (`3,000×–10,000×` at `1%–2%` errors) can retain 2–6 short residual error contigs alongside the full genome.
+4. **Genome scale & memory ceiling:** The largest genome benchmarked with `CARINA v0.3.0` is `12 Mb` (`S. cerevisiae`); `5 Mb` bacterial HiFi requires `~10 GiB` RAM. Full `3.1 Gb` diploid human whole-genome assembly is not supported by the current in-memory v0.3.0 engine and requires dedicated external-memory sharded indexing.
+5. **Pre-freeze development blind check (`blind_v08`) & edge trade-offs:** An earlier three-isolate download (`blind_v08`: `DRR250738`, `DRR546376`, `ERR13744128`) was fetched prior to the final v0.3.0 source freeze and superseded by the strictly post-freeze `blind_v09` isolates above (the frozen v0.3.0 binary gives `9` contigs / `2.94 Mb` on `DRR546376` ONT and `6` contigs / `4.77 Mb` N50 on `ERR13744128` HiFi). Additional measured edge trade-offs: a diploid chain whose heterozygous bubbles span `< 2%` of total chain length is emitted as one copy (Step 6.5 gate, observed active on `R2` alone among tested genomes); a very thin replicon below `~3×` beside a `60×` replicon loses coverage (`2×` beside `60×`: `87% -> 67%`, while `>= 3×` stays within 2 points); and an `8×` minor strain beside a `60×` strain at `1%` divergence drops `68% -> 52%`.
+6. **Tetraploid contiguity & CLI/I/O notes:** On `T4_tetraploid_hifi`, `CARINA` recovers `98.4%` mean (`96.0%` min) hapmer completeness with `0` misassemblies (`NGA50 95.2 kb`) vs `hifiasm` (`238 kb`). Unwritable `--gfa` or `--stats` paths warn without failing assembly, plain uncompressed FASTQ files truncated mid-record are parsed up to the last complete record (truncated `.gz` fails loudly with exit code `2`), and single-read inputs emit an empty FASTA with exit code `0`.
 
-If you use CARINA, please cite [`CITATION.cff`](CITATION.cff) (MIT License, Copyright (c) 2026 Alexander Tarashansky, OpenEvidence).
+## Citation & License
+
+MIT License — `Copyright (c) 2026 Alexander Tarashansky, OpenEvidence`. See [`LICENSE`](LICENSE) and [`CITATION.cff`](CITATION.cff).

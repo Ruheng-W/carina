@@ -174,14 +174,21 @@ def n50_tally(cases, tol=0.95):
     return ok, len(cases)
 
 
-def flye_leads_ont(cases):
-    """True when, on every ONT genome, Flye gives fewer contigs and a higher QV against the reference."""
-    res = []
+def ont_vs_flye(cases, tol=0.95):
+    """On ONT genomes with a reference: (genomes where CARINA's NGA50 is within 5% of Flye's or above, total)."""
+    ok = n = 0
     for k, sp, reads, acc, src in cases:
-        if "ONT" not in reads: continue
         d = {base(t): r for t, r in real_runs(k, src)}
-        res.append(d["flye"]["n_contigs"] < d["carina"]["n_contigs"] and d["flye"]["ref_qv"] > d["carina"]["ref_qv"])
-    return bool(res) and all(res)
+        if "ONT" in reads and "flye" in d and "ref_nga50" in d["carina"]:
+            n += 1; ok += d["carina"]["ref_nga50"] >= tol * d["flye"]["ref_nga50"]
+    return ok, n
+
+
+def real_title(prefix, cases):
+    a, b = n50_tally(cases)
+    k, n = ont_vs_flye(cases)
+    t = f"{prefix}: N50 within 5% of the best specialist on {a} of {b}"
+    return t + (f"; ONT NGA50 level with Flye or above on {k} of {n}" if n else "")
 
 
 # ================================================================ FIGURE 1
@@ -223,7 +230,9 @@ def fig1():
     ax.set_xlabel("NGA50 against ground truth\n(kb, higher is better)")
 
     # ---- B: switch error + misassemblies
-    panel(fig, xB - 0.2, 0.72, "B", f"{mis_carina} misassemblies in {n} of {n}")
+    mis_inc = sum(r["misassemblies"] for rr in runs for t, r in rr if t != "carina")
+    assert mis_carina == 0, "CARINA has misassemblies: rewrite the panel B title"
+    panel(fig, xB - 0.2, 0.72, "B", f"0 misassemblies (specialists: {mis_inc})")
     ax = axes_in(fig, xB, top, wB, hh); rows_bg(ax, n); despine(ax, left=True)
     for i, rr in enumerate(runs):
         for (t, r), dy in zip(rr, offsets(len(rr))):
@@ -365,17 +374,14 @@ def real_block(fig, y0, cases, rh=0.2, gap=0.13, xlabel=True):
 
 
 def fig2():
-    H = 9.95
+    H = 9.95 + 0.2 * (sum(len(real_runs(c[0], c[4])) for c in REAL_CASES) - 25)
     fig = plt.figure(figsize=(W, H))
     dev = [c for c in REAL_CASES if c[4] is DEV]; blind = [c for c in REAL_CASES if c[4] is BLIND]
-    a, b = n50_tally(dev)
-    tail = lambda cs: "; Flye stays ahead on ONT" if flye_leads_ont(cs) else ""
-    panel(fig, 0.1, 0.22, "A", f"Public genomes: N50 within 5% of the best specialist on {a} of {b}" + tail(dev))
+    panel(fig, 0.1, 0.22, "A", real_title("Public genomes", dev))
     yA = 0.72
     hA = real_block(fig, yA, dev, xlabel=False)
     yB = yA + hA + 0.72
-    a, b = n50_tally(blind)
-    panel(fig, 0.1, yB - 0.42, "B", f"Sealed holdouts, run once: N50 within 5% on {a} of {b}" + tail(blind))
+    panel(fig, 0.1, yB - 0.42, "B", real_title("Sealed holdouts, run once", blind))
     hB = real_block(fig, yB, blind, xlabel=True)
 
     # ---- C: capability matrix (synthetic ground truth)
@@ -433,36 +439,63 @@ def fig2():
 
 
 # ================================================================ FIGURE 3
+def versus(rows, field):
+    """{specialist: (cases where CARINA's value is lower, cases where both were measured)}."""
+    out = {}
+    for *_, rr in rows:
+        d = {base(t): r[field] for t, r in rr if r.get(field) is not None}
+        for t, v in d.items():
+            if t != "carina" and "carina" in d:
+                k, n = out.get(t, (0, 0)); out[t] = (k + (d["carina"] < v), n + 1)
+    return out
+
+
 def fig3():
-    rowsA = []  # (section, label, italic?, runs)
+    rowsA = []  # (section, label, reads or None, runs)
     for k, lab in SYN_CASES:
         rowsA.append(("Synthetic stress tests", lab, None, syn_runs(k)))
     for k, sp, reads, acc, src in REAL_CASES:
-        sec = "Public genomes" if src is DEV else "Sealed holdouts"
-        rowsA.append((sec, sp, reads, real_runs(k, src)))
-    n = len(rowsA)
-    rh = 0.285
-    H = 0.95 + n * rh + 2 * 0.2 + 0.55
-    fig = plt.figure(figsize=(W, H))
-    key(fig, 0.12, 0.42, ORDER)
-
-    # ---- A: wall clock
-    faster = sum(all(r["wall_s"] > rr[0][1]["wall_s"] for t, r in rr[1:]) for _, _, _, rr in rowsA[:len(SYN_CASES)])
-    real_w = [rr[0][1]["wall_s"] for _, _, _, rr in rowsA[len(SYN_CASES):]]
-    panel(fig, 0.1, 0.22, "A", f"CARINA is the fastest tool on {faster} of {len(SYN_CASES)} stress tests; real genomes take {min(real_w)/60:.1f}–{max(real_w)/60:.1f} min")
-    xA, wA, top = 2.2, 1.9, 0.98
+        rowsA.append(("Public genomes" if src is DEV else "Sealed holdouts", sp, reads, real_runs(k, src)))
+    rh, top = 0.262, 1.08
+    xA, wA, xB = 2.2, 2.55, 5.0
+    wB = W - 0.2 - xB
     ypos, y, last = [], 0.0, None
     for sec, *_ in rowsA:
         if sec != last and last is not None: y += 0.2 / rh
         ypos.append(y); y += 1; last = sec
     total = y
-    ax = axes_in(fig, xA, top, wA, total * rh); despine(ax, left=True)
+    yC = top + total * rh + 1.22
+    hC = 1.5
+    H = yC + hC + 0.5
+    fig = plt.figure(figsize=(W, H))
+    key(fig, 0.12, 0.42, ORDER)
+
+    # ---- titles from the data
+    syn = rowsA[:len(SYN_CASES)]
+    faster = sum(all(r["wall_s"] > rr[0][1]["wall_s"] for t, r in rr[1:]) for *_, rr in syn)
+    real_w = [rr[0][1]["wall_s"] for *_, rr in rowsA[len(SYN_CASES):]]
+    panel(fig, 0.1, 0.22, "A", f"CARINA is the fastest tool on {faster} of {len(SYN_CASES)} stress tests; "
+                               f"real genomes take {min(real_w)/60:.1f}–{max(real_w)/60:.1f} min")
+    mem = versus(rowsA, "peak_rss_mb")
+    names = lambda ts: " and ".join(TOOLS[t][0] for t in ts)
+    less = [t for t in ORDER if t in mem and mem[t][0] == mem[t][1]]
+    more = [t for t in ORDER if t in mem and mem[t][0] == 0]
+    mixed = [t for t in ORDER if t in mem and 0 < mem[t][0] < mem[t][1]]
+    l1 = f"Less memory than {names(less)}" if less else "Peak memory"
+    l2 = "; ".join(([f"more than {names(more)}"] if more else []) +
+                   [f"below {TOOLS[t][0]} in {mem[t][0]} of {mem[t][1]}" for t in mixed])
+    panel(fig, xB - 0.2, 0.72, "B", l1 + ("," if l2 else ""))
+    fig.text((xB - 0.01) / W, 1 - 0.87 / H, l2, fontsize=8.3, color=INK, va="baseline")
+
+    # ---- A wall clock, B peak memory: same rows
     axL = axes_in(fig, 0.1, top, xA - 0.1, total * rh); axL.axis("off"); axL.set_xlim(0, 1); axL.set_ylim(total - 0.5, -0.5)
-    ax.set_ylim(total - 0.5, -0.5); ax.set_yticks([])
+    axW = axes_in(fig, xA, top, wA, total * rh); axM = axes_in(fig, xB, top, wB, total * rh)
+    for ax in (axW, axM):
+        despine(ax, left=True); ax.set_ylim(total - 0.5, -0.5); ax.set_yticks([])
     last = None
     for i, ((sec, lab, sub, rr), yy) in enumerate(zip(rowsA, ypos)):
         if i % 2 == 0:
-            ax.axhspan(yy - 0.5, yy + 0.5, color=BAND, lw=0, zorder=0); axL.axhspan(yy - 0.5, yy + 0.5, color=BAND, lw=0, zorder=0)
+            for ax in (axL, axW, axM): ax.axhspan(yy - 0.5, yy + 0.5, color=BAND, lw=0, zorder=0)
         if sub is None:
             axL.text(0.985, yy, lab, ha="right", va="center", fontsize=6.9, color=INK)
         else:
@@ -472,78 +505,59 @@ def fig3():
             axL.text(bb.x0, yy, lab, ha="right", va="center", fontsize=6.9, color=INK, fontstyle="italic")
         for (t, r), dy in zip(rr, offsets(len(rr), 0.5)):
             _, c, m = TOOLS[base(t)]
-            ax.plot(r["wall_s"], yy - dy, marker=m, ms=5.4 if t == "carina" else 4.6, color=c, mec="white", mew=0.4, ls="none", zorder=4)
+            kw = dict(marker=m, ms=5.4 if t == "carina" else 4.6, color=c, mec="white", mew=0.4, ls="none", zorder=4)
+            axW.plot(r["wall_s"], yy - dy, **kw)
+            if r.get("peak_rss_mb") is not None:
+                axM.plot(r["peak_rss_mb"] / 1024, yy - dy, **kw)
         if sec != last:
-            ax.text(1.0, yy - 0.5, sec, transform=ax.get_yaxis_transform(), ha="right", va="bottom",
-                    fontsize=6.6, color="#777777", fontstyle="italic") if last is not None else \
-                ax.text(1.0, yy - 0.42, sec, transform=ax.get_yaxis_transform(), ha="right", va="top",
-                        fontsize=6.6, color="#777777", fontstyle="italic", path_effects=HALO, zorder=6)
+            first = last is None
+            axW.text(1.0, yy - (0.42 if first else 0.5), sec, transform=axW.get_yaxis_transform(), ha="right",
+                     va="top" if first else "bottom", fontsize=6.6, color="#777777", fontstyle="italic",
+                     path_effects=HALO, zorder=6)
             last = sec
-    ax.set_xscale("log"); ax.set_xlim(1.2, 700); ax.set_xticks([3, 10, 30, 100, 300])
-    ax.set_xticklabels(["3", "10", "30", "100", "300"]); ax.minorticks_off()
-    ax.set_xlabel("Wall-clock time (s, log scale, lower is better)")
-
-    # ---- B: peak RAM
-    xR = 5.75; wR = W - xR - 0.3
-    ram = []
-    for k, sp, reads, acc, src in REAL_CASES:
-        rr = [(t, r) for t, r in real_runs(k, src) if "peak_rss_mb" in r]
-        if len(rr) > 1: ram.append((sp, reads, rr))
-    cmp_ = {}  # specialist -> [CARINA uses less memory?] over every genome where both were measured
-    for *_, rr in ram:
-        d = {base(t): r["peak_rss_mb"] for t, r in rr}
-        for t, v in d.items():
-            if t != "carina": cmp_.setdefault(t, []).append(d["carina"] < v)
-    less = [TOOLS[t][0] for t in ORDER if t in cmp_ and all(cmp_[t])]
-    more = [TOOLS[t][0] for t in ORDER if t in cmp_ and not any(cmp_[t])]
-    assert len(less) + len(more) == len(cmp_), "mixed memory result: rewrite the panel B title"
-    panel(fig, 4.4, 0.72, "B", f"Less memory than {' and '.join(less)}," if less else "Peak memory")
-    fig.text((4.4 + 0.19) / W, 1 - 0.86 / H, f"more than {' and '.join(more)}" if more else "", fontsize=8.3, color=INK, va="baseline")
-    nb = sum(len(rr) for *_, rr in ram) + 0.7 * (len(ram) - 1)
-    hB = nb * 0.19
-    ax = axes_in(fig, xR, top + 0.08, wR, hB); despine(ax, left=True)
-    yy = 0.0; ticks = []
-    for sp, reads, rr in ram:
-        y0g = yy
-        for t, r in rr:
-            name, c, m = TOOLS[base(t)]
-            gb = r["peak_rss_mb"] / 1000
-            ax.barh(yy, gb, height=0.74, color=c, alpha=1.0 if t == "carina" else 0.8, lw=0, zorder=3)
-            ax.text(gb + 0.3, yy, f"{gb:.1f}", va="center", fontsize=6.4, color="#444444")
-            ax.text(-0.35, yy, name, ha="right", va="center", fontsize=6.4, color=c,
-                    fontweight="bold" if t == "carina" else "normal")
-            yy += 1
-        mid = (y0g + yy - 1) / 2
-        ax.text(-6.9, mid - 0.4, sp, ha="right", va="center", fontsize=6.6, fontstyle="italic", color=INK, clip_on=False)
-        ax.text(-6.9, mid + 0.45, reads, ha="right", va="center", fontsize=6.2, color="#555555", clip_on=False)
-        yy += 0.7
-    ax.set_ylim(yy - 0.7 - 0.4, -0.6); ax.set_yticks([]); ax.set_xlim(0, 20.5); ax.set_xticks([0, 5, 10, 15])
-    ax.set_xlabel("Peak memory (GB, lower is better)")
+    wmax = max(r["wall_s"] for *_, rr in rowsA for _, r in rr)
+    axW.set_xscale("log"); axW.set_xlim(1.2, wmax * 1.6)
+    axW.set_xticks([t for t in (3, 10, 30, 100, 300, 1000) if t < wmax * 1.6])
+    axW.set_xticklabels([f"{t:,}" for t in axW.get_xticks()]); axW.minorticks_off()
+    axW.set_xlabel("Wall-clock time (s, log scale, lower is better)")
+    axM.set_xscale("log"); axM.set_xlim(0.15, 40); axM.set_xticks([0.3, 1, 3, 10, 30])
+    axM.set_xticklabels(["0.3", "1", "3", "10", "30"]); axM.minorticks_off()
+    axM.set_xlabel("Peak memory (GiB, log scale, lower is better)")
+    th = {f["threads"] for f in (SYN, DEV, BLIND) if "threads" in f}
+    if th:
+        fig.text(0.1 / W, 1 - (top + total * rh + 0.62) / H,
+                 f"All tools run with the same thread count ({' or '.join(str(t) for t in sorted(th))}); "
+                 "memory is the peak resident set size of the process.", fontsize=6.5, color="#555555", va="center")
 
     # ---- C: GPU
-    yC = top + 0.08 + hB + 1.12
     g = GPU["runs"]; smax = max(r["speedup_x"] for r in g); dmax = max(r["max_eval_diff"] for r in g)
     kok = all(r["exact_k_match"] for r in g) and min(r["k_accuracy_1to4"] for r in g) == 1.0
-    panel(fig, 4.4, yC - 0.42, "C", f"H100 GPU: up to {smax:.1f}× faster, same eigenvalues")
-    hC = top + total * rh - yC - 0.5
-    ax = axes_in(fig, 4.95, yC, W - 0.2 - 4.95, hC); despine(ax)
+    best = max(g, key=lambda r: r["speedup_x"])
+    gpu = GPU["gpu_name"].replace("NVIDIA ", "").split(" ")[0]
+    panel(fig, 0.1, yC - 0.22, "C", f"{gpu} GPU: up to {smax:.1f}× faster on the batched eigensolve, same eigenvalues")
+    ax = axes_in(fig, 0.72, yC, 3.5, hC); despine(ax)
     xs = np.arange(len(g))
     for x, r in zip(xs, g):
-        s = r["speedup_x"]
-        ax.bar(x, s, width=0.56, color=NAVY if s >= 1 else GREY, lw=0, zorder=3)
-        ax.text(x, s + 0.5, f"{s:.1f}×" if s >= 1 else f"{s:.2f}×\nGPU slower", ha="center", va="bottom", fontsize=7.0,
-                color=NAVY if s >= 1 else "#555555", fontweight="bold" if s >= 1 else "normal", linespacing=1.1)
+        v = r["speedup_x"]
+        ax.bar(x, v, width=0.56, color=NAVY if v >= 1 else GREY, lw=0, zorder=3)
+        ax.text(x, v + 0.5, f"{v:.1f}×" if v >= 1 else f"{v:.2f}×\nGPU slower", ha="center", va="bottom", fontsize=7.0,
+                color=NAVY if v >= 1 else "#555555", fontweight="bold" if v >= 1 else "normal", linespacing=1.1)
     ax.axhline(1, color=CRIMSON, lw=0.7, ls=(0, (3, 2)), zorder=4)
-    ax.set_yticks([0, 5, 10, 15, 20])
     ax.set_xticks(xs)
-    ax.set_xticklabels([f"{r['batch_B']:,} matrices\n{r['matrix_N']}×{r['matrix_N']}\n|Δλ| ≤ {r['max_eval_diff']:.1e}" for r in g], fontsize=6.4)
-    ax.set_xlim(-0.5, len(g) - 0.45); ax.set_ylim(0, smax * 1.22)
-    ax.set_ylabel("Speed-up over CPU (×; dashed = CPU)")
-    ax.tick_params(axis="x", length=0)
-    ax.set_xlabel(f"Batched weighted Bethe-Hessian eigensolve, {GPU['gpu_name'].replace('NVIDIA ', '').split(' HBM')[0]}\n"
-                  f"largest eigenvalue gap GPU vs CPU: {dmax:.2e}\n"
-                  "component count K ∈ {1..4}: " + ("identical in 100% of matrices" if kok else "MISMATCH"),
-                  fontsize=6.6, labelpad=5)
+    ax.set_xticklabels([f"{r['batch_B']:,} matrices\n{r['matrix_N']}×{r['matrix_N']}" for r in g], fontsize=6.6)
+    ax.set_xlim(-0.5, len(g) - 0.45); ax.set_ylim(0, smax * 1.3); ax.set_yticks([0, 5, 10, 15, 20])
+    ax.set_ylabel("Speed-up over CPU\n(×; dashed = CPU)"); ax.tick_params(axis="x", length=0)
+    tiles = [(f"{smax:.1f}×", "largest speed-up", f"{best['batch_B']:,} matrices of {best['matrix_N']}×{best['matrix_N']}"),
+             (f"{dmax:.2e}", "largest eigenvalue gap", "GPU vs CPU, all batch sizes"),
+             ("100%" if kok else "MISMATCH", "same component count", "K from 1 to 4, every matrix")]
+    x0, tw, thh, gap = 4.55, W - 0.12 - 4.55, 0.5, 0.1
+    for j, (big, mid, small) in enumerate(tiles):
+        a = axes_in(fig, x0, yC - 0.1 + j * (thh + gap), tw, thh); a.axis("off"); a.set_xlim(0, 1); a.set_ylim(0, 1)
+        a.add_patch(FancyBboxPatch((0.005, 0.03), 0.99, 0.94, boxstyle="round,pad=0,rounding_size=0.04",
+                                   fc=BAND, ec="none", transform=a.transAxes))
+        a.text(0.04, 0.5, big, fontsize=12.5, color=NAVY, fontweight="bold", va="center")
+        a.text(0.44, 0.66, mid, fontsize=7.4, color=INK, va="center")
+        a.text(0.44, 0.3, small, fontsize=6.4, color="#555555", va="center")
     save(fig, "fig3_systems_and_gpu")
 
 

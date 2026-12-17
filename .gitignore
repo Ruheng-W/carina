@@ -8,3 +8,4 @@ build/
 .pytest_cache/
 src/carina/_bin/
 .DS_Store
+benchmarks/measure_wait4

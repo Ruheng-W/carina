@@ -654,7 +654,6 @@ inline SpectralProfile calibrate_spectrum(const ReadPool& pool, int n_threads) {
 // Stage 2: Strand-Symmetric Full-Window Solid-k-mer 1-bp Read Error Correction
 // ============================================================================
 inline uint64_t correct_reads_solid_kmer(ReadPool& pool, const SpectralProfile& sp, int n_threads) {
-    (void)sp;
     int k_ec = static_cast<int>(std::floor(0.42 * static_cast<double>(sp.l_p50)));
     k_ec = std::clamp(k_ec, 21, 31);
     if ((k_ec & 1) == 0) k_ec--;

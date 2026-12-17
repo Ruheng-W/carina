@@ -1637,6 +1637,7 @@ static inline EcStats correct_long_reads_poa(
     constexpr int K_SEED = 15;
     constexpr int S_SEED = 5;
 
+    std::vector<int> r1_deg(Nl, 0);
     for (int round = 0; round < n_rounds; ++round) {
         auto tr0 = std::chrono::steady_clock::now();
 
@@ -1687,14 +1688,14 @@ static inline EcStats correct_long_reads_poa(
             }
             i = j;
         }
-        uint64_t med_occ = 20;
+        uint64_t raw_med_occ = 0, med_occ = 20;
         if (!occ_list.empty() && total_non_single_postings > 0) {
             std::sort(occ_list.begin(), occ_list.end());
             uint64_t acc = 0;
             uint64_t half_p = total_non_single_postings / 2;
             for (uint32_t occ : occ_list) {
                 acc += occ;
-                if (acc >= half_p) { med_occ = std::max<uint64_t>(8, (uint64_t)occ); break; }
+                if (acc >= half_p) { raw_med_occ = (uint64_t)occ; med_occ = std::max<uint64_t>(8, (uint64_t)occ); break; }
             }
         }
         const uint64_t max_repeat_occ = std::max<uint64_t>(128, med_occ * 16);
@@ -2103,6 +2104,26 @@ static inline EcStats correct_long_reads_poa(
 
                 find_neighbors_for_read(u, 80, nbs);
                 tl_nbs[tid] += (int64_t)nbs.size();
+                if (round == 0) r1_deg[u] = (int)nbs.size();
+                const bool is_last_round = (round + 1 == n_rounds);
+                int nb_med_deg = 0;
+                if (is_last_round && !nbs.empty()) {
+                    std::vector<int> ndegs;
+                    ndegs.reserve(nbs.size());
+                    for (const auto& aln : nbs) ndegs.push_back(r1_deg[aln.other_id]);
+                    std::nth_element(ndegs.begin(), ndegs.begin() + ndegs.size() / 2, ndegs.end());
+                    nb_med_deg = ndegs[ndegs.size() / 2];
+                }
+                // Scale-free neighbor-degree outlier exclusion:
+                //   (1) Isolated read (< 2 overlaps) in a >= 8x dataset -> uncorrected noise read
+                //   (2) Read with < 1/4 of its own neighbors' median overlap degree in a >= 12x neighborhood
+                //       -> corrupted failed-pore/chimeric outlier (never triggers on 3x-6x or 4x thin replicons
+                //       where neighbors share the same low degree, nor on clean polyploids where ratio ~ 1.0!)
+                if (is_last_round && ((raw_med_occ >= 8 && nbs.size() < 2) ||
+                                      (nb_med_deg >= 12 && (int)nbs.size() * 4 < nb_med_deg))) {
+                    next_seqs[u].clear();
+                    continue;
+                }
                 if (nbs.size() < 2) {
                     next_seqs[u] = cur_seqs[u];
                     continue;
@@ -2183,8 +2204,37 @@ static inline EcStats correct_long_reads_poa(
                 //     (substitutions + RLE-indel polymorphisms for run-boundary SNPs like AAA <-> AAG)
                 //     + +/-2 RLE indel-ambiguity masking for substitutions + 5-bp MNP collapse!
                 int reg_u = cur_reg[u];
-                double eps_u = (reg_u < (int)mix.regimes.size()) ? mix.regimes[reg_u].eps_rle : 0.01;
-                double phi_u = (reg_u < (int)mix.regimes.size()) ? mix.regimes[reg_u].phi_bb : 0.01;
+                double eps_sum_p = (reg_u < (int)mix.regimes.size()) ? mix.regimes[reg_u].eps_rle : 0.01;
+                double phi_sum_p = (reg_u < (int)mix.regimes.size()) ? mix.regimes[reg_u].phi_bb : 0.01;
+                int n_p_cnt = 1;
+                for (const auto& aln : nbs) {
+                    int rv = cur_reg[aln.other_id];
+                    if (rv >= 0 && rv < (int)mix.regimes.size()) {
+                        eps_sum_p += mix.regimes[rv].eps_rle;
+                        phi_sum_p += mix.regimes[rv].phi_bb;
+                        n_p_cnt++;
+                    }
+                }
+                double eps_u = eps_sum_p / (double)n_p_cnt;
+                double phi_u = phi_sum_p / (double)n_p_cnt;
+
+                auto strand_concordant = [](int kp, int np, int kn, int nn) -> bool {
+                    if (np < 4 || nn < 4) return true;
+                    if (kp == 0 || kn == 0) return false;
+                    double p_pool = (double)(kp + kn) / (double)(np + nn);
+                    auto xlogx = [](double x, double q) -> double {
+                        return (x > 0.0 && q > 1e-12) ? x * std::log(x / q) : 0.0;
+                    };
+                    double g_stat = 2.0 * (
+                        xlogx(kp, np * p_pool) + xlogx(np - kp, np * (1.0 - p_pool)) +
+                        xlogx(kn, nn * p_pool) + xlogx(nn - kn, nn * (1.0 - p_pool))
+                    );
+                    double rp = (double)kp / np, rn = (double)kn / nn;
+                    if (g_stat > 10.83 && (std::min(rp, rn) < 0.06 || std::max(rp, rn) > 5.0 * std::min(rp, rn) + 0.05)) {
+                        return false;
+                    }
+                    return true;
+                };
 
                 struct PolySite {
                     int32_t pos;
@@ -2202,7 +2252,7 @@ static inline EcStats correct_long_reads_poa(
                     if (tot_all < 5) continue;
 
                     // (i) Check RLE substitution polymorphism (masked within +/-2 of >=15% indel columns)
-                    bool near_indel = false;
+                    bool near_indel = false, flank_indel = false;
                     int lo_w = std::max(0, t - 2), hi_w = std::min(Lu - 1, t + 2);
                     for (int w = lo_w; w <= hi_w; ++w) {
                         int tw = cp[w][0] + cp[w][1] + cp[w][2] + cp[w][3] +
@@ -2210,7 +2260,7 @@ static inline EcStats correct_long_reads_poa(
                         int dw = del_pos[w] + del_neg[w];
                         if (tw + dw > 0 && (dw * 100 >= 15 * (tw + dw) || ins_cnt[w] * 100 >= 15 * (tw + dw))) {
                             near_indel = true;
-                            break;
+                            if (w != t) flank_indel = true;
                         }
                     }
 
@@ -2228,7 +2278,7 @@ static inline EcStats correct_long_reads_poa(
                         if (k_tot >= min_k && k_tot * 100 >= 8 * n_two) {
                             int kp = cp[t][b2], np = cp[t][b1] + cp[t][b2];
                             int kn = cn[t][b2], nn = cn[t][b1] + cn[t][b2];
-                            if (!(np >= 4 && nn >= 4 && (kp == 0 || kn == 0))) {
+                            if (strand_concordant(kp, np, kn, nn)) {
                                 double eps_col = std::max(0.0015, eps_u);
                                 auto [llr_h0, llr_sb] = strand_stratified_bb_test(kp, np, kn, nn, eps_col, phi_u);
                                 double tau_h0 = 0.5 * std::log((double)n_two) + 5.5;
@@ -2244,7 +2294,7 @@ static inline EcStats correct_long_reads_poa(
                     }
 
                     // (ii) Check length-preserving run-boundary RLE deletion polymorphism (captures TCA <-> TTA SNPs!)
-                    if (!added_sub && tot_all >= 6) {
+                    if (!added_sub && !flank_indel && tot_all >= 6) {
                         int rdp = rb_del_pos[t], rdn = rb_del_neg[t];
                         int d_tot = rdp + rdn;
                         int pres_tot = tot_b;
@@ -2257,7 +2307,7 @@ static inline EcStats correct_long_reads_poa(
                             int nn = cn[t][0] + cn[t][1] + cn[t][2] + cn[t][3] + rdn;
                             int kp = del_is_minor ? rdp : (np - rdp);
                             int kn = del_is_minor ? rdn : (nn - rdn);
-                            if (!(np >= 4 && nn >= 4 && (kp == 0 || kn == 0))) {
+                            if (strand_concordant(kp, np, kn, nn)) {
                                 double eps_indel = std::max(0.002, 2.5 * eps_u);
                                 auto [llr_h0, llr_sb] = strand_stratified_bb_test(kp, np, kn, nn, eps_indel, phi_u);
                                 double tau_h0 = 0.5 * std::log((double)tot_all) + 6.5;
@@ -2272,7 +2322,7 @@ static inline EcStats correct_long_reads_poa(
                     }
 
                     // (iii) Check 1-bp RLE insertion polymorphism (captures AAA <-> AAG run-boundary SNPs on the AAA read!)
-                    if (!added_sub && tot_all >= 6) {
+                    if (!added_sub && !flank_indel && tot_all >= 6) {
                         int best_ib = 0, best_ic = ins1_pos[t][0] + ins1_neg[t][0];
                         for (int b = 1; b < 4; ++b) {
                             int c = ins1_pos[t][b] + ins1_neg[t][b];
@@ -2285,7 +2335,7 @@ static inline EcStats correct_long_reads_poa(
                             bool ins_is_minor = (best_ic * 2 <= tot_all);
                             int kp = ins_is_minor ? std::min(np, ins1_pos[t][best_ib]) : std::max(0, np - ins1_pos[t][best_ib]);
                             int kn = ins_is_minor ? std::min(nn, ins1_neg[t][best_ib]) : std::max(0, nn - ins1_neg[t][best_ib]);
-                            if (!(np >= 4 && nn >= 4 && (kp == 0 || kn == 0))) {
+                            if (strand_concordant(kp, np, kn, nn)) {
                                 double eps_indel = std::max(0.002, 2.5 * eps_u);
                                 auto [llr_h0, llr_sb] = strand_stratified_bb_test(kp, np, kn, nn, eps_indel, phi_u);
                                 double tau_h0 = 0.5 * std::log((double)tot_all) + 6.5;

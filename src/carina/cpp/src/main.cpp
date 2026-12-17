@@ -163,6 +163,12 @@ int main(int argc, char** argv) {
         mate_edges = std::move(sr.mate_edges);
     }
 
+    {
+        std::vector<int> kept_long;
+        kept_long.reserve(long_idx.size());
+        for (int ri : long_idx) if (ec_reads[ri].seq.size() >= 400) kept_long.push_back(ri);
+        if (!kept_long.empty()) long_idx.swap(kept_long);
+    }
     size_t base_id = templates.size();
     templates.resize(base_id + long_idx.size());
     #pragma omp parallel for num_threads(n_threads) schedule(static)

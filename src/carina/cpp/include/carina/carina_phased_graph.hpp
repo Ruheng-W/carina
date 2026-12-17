@@ -3324,6 +3324,7 @@ assemble_phased_string_graph(
                 std::string hap1_seq = get_ou_seq(start_ou);
                 std::string hap2_seq = hap1_seq;
                 bool chain_is_diploid = false;
+                int64_t dip_arm_bp = 0;
                 bool chain_is_circular = false;
                 int wrap_ovl_1 = 0, wrap_ovl_2 = 0;
 
@@ -3353,6 +3354,7 @@ assemble_phased_string_graph(
 
                         if (B.is_diploid) {
                             chain_is_diploid = true;
+                            dip_arm_bp += (int64_t)unitigs[B.oa >> 1].seq.size();
                             int arm1 = B.oa, arm2 = B.ob;
                             int ovl_u1 = B.ovl_ua, ovl_u2 = B.ovl_ub;
                             int ovl_1w = B.ovl_aw, ovl_2w = B.ovl_bw;
@@ -3466,12 +3468,13 @@ assemble_phased_string_graph(
                     trim_circular_seq(hap1_seq, wrap_ovl_1);
                     if (chain_is_diploid) trim_circular_seq(hap2_seq, wrap_ovl_2);
                 }
+                const int64_t hap1_len = (int64_t)hap1_seq.size();
                 u_h1.seq = std::move(hap1_seq);
                 u_h1.is_circular = chain_is_circular;
                 u_h1.mean_depth = d_sum1 / std::max(1, d_cnt);
                 u_h1.dosage = 1;
                 phased_unitigs.push_back(std::move(u_h1));
-                if (chain_is_diploid) {
+                if (chain_is_diploid && dip_arm_bp * 50 >= hap1_len) {
                     u_h2.seq = std::move(hap2_seq);
                     u_h2.is_circular = chain_is_circular;
                     u_h2.mean_depth = d_sum2 / std::max(1, d_cnt);

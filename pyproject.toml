@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77.0.0"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "carina-asm"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-tuning, haplotype-resolved de novo genome assembler unifying short, HiFi, and ONT reads"
 readme = "README.md"
 license = "MIT"

@@ -1,4 +1,4 @@
-"""Comprehensive CPU + CUDA test suite for CARINA v0.2.0."""
+"""Comprehensive CPU + CUDA test suite for CARINA v0.3.0."""
 
 from __future__ import annotations
 
@@ -626,3 +626,105 @@ def test_short_read_2000x_2pct_error_plasmid(tmp_path: Path) -> None:
     res = assemble(fq1, tmp_path / "p2k.fa", reads2=fq2, threads=8)
     assert res.n_contigs == 1
     assert res.n50 >= 8900
+
+
+def test_ont_failed_pore_and_chimera_spike_single_circle(tmp_path: Path) -> None:
+    """Haploid 3%-error ONT reads spiked with 22%-error failed-pore reads and chimeras close to one exact circle."""
+    rng = np.random.default_rng(30301)
+    genome = _rand_dna(rng, 60000)
+    reads = _sample_reads(rng, [genome], cov=40.0, rlen=7000, err=0.03, circular=True)
+    for ji in range(20):
+        s = _mutate(rng, genome[ji * 1000 : ji * 1000 + 8000], 0.22)
+        reads.append((f"junk_{ji}", s, "!" * len(s)))
+    for ci in range(10):
+        p1, p2 = int(rng.integers(0, 25000)), int(rng.integers(30000, 55000))
+        s = _mutate(rng, genome[p1 : p1 + 4000] + genome[p2 : p2 + 4000], 0.03)
+        reads.append((f"chim_{ci}", s, "I" * len(s)))
+    fq = tmp_path / "ont_spike.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "ont_spike.fa", threads=8)
+    assert res.n_contigs == 1
+    assert res.n_circular == 1
+    assert abs(res.total_bp - len(genome)) <= 60
+
+
+def test_low_cov_8x_ont_diploid_preserved(tmp_path: Path) -> None:
+    """Low-coverage (8x/hap) 3%-error diploid ONT retains both haplotypes cleanly under EC support trimming."""
+    rng = np.random.default_rng(30302)
+    h1 = _rand_dna(rng, 50000)
+    h2 = _mutate(rng, h1, snp_rate=0.01)
+    reads = _sample_reads(rng, [h1, h2], cov=8.0, rlen=7000, err=0.03, circular=False)
+    fq = tmp_path / "dip8x.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "dip8x.fa", threads=8)
+    assert res.n_contigs <= 4
+    assert res.total_bp >= 88000
+    assert res.n50 >= 42000
+
+
+def test_long_read_low_cov_4x_and_6x_preserved(tmp_path: Path) -> None:
+    """Low-coverage (4x and 6x) circular long-read genomes assemble cleanly without over-trimming."""
+    rng = np.random.default_rng(30304)
+    genome = _rand_dna(rng, 100000)
+    for cov, min_bp in ((4.0, 88000), (6.0, 96000)):
+        reads = _sample_reads(rng, [genome], cov=cov, rlen=9000, err=0.001, circular=True)
+        fq = tmp_path / f"lc_{int(cov)}x.fq"
+        _write_fq(fq, reads)
+        res = assemble(fq, tmp_path / f"lc_{int(cov)}x.fa", threads=8)
+        assert res.total_bp >= min_bp, f"Low-cov {cov}x dropped genome: {res.total_bp}"
+
+
+def test_long_read_thin_replicon_4x_beside_40x_preserved(tmp_path: Path) -> None:
+    """A 4x plasmid beside a 40x chromosome is fully recovered by scale-free neighbor-degree QC."""
+    rng = np.random.default_rng(30305)
+    chrom = _rand_dna(rng, 120000)
+    plasmid = _rand_dna(rng, 20000)
+    reads = (
+        _sample_reads(rng, [chrom], cov=40.0, rlen=9000, err=0.001, circular=True)
+        + _sample_reads(rng, [plasmid], cov=4.0, rlen=9000, err=0.001, circular=True)
+    )
+    fq = tmp_path / "thin_4x_40x.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "thin_4x_40x.fa", threads=8)
+    assert res.total_bp >= 136000, f"Dropped 4x plasmid beside 40x chr: total_bp={res.total_bp}"
+    assert res.n_circular >= 2
+
+
+def test_long_read_high_depth_ont_and_thin_4x_ont_preserved(tmp_path: Path) -> None:
+    """A 4x ONT replicon beside a 40x ONT replicon is retained cleanly."""
+    rng = np.random.default_rng(30306)
+    g1 = _rand_dna(rng, 100000)
+    g2 = _rand_dna(rng, 80000)
+    reads = (
+        _sample_reads(rng, [g1], cov=40.0, rlen=9000, err=0.03, circular=True)
+        + _sample_reads(rng, [g2], cov=4.0, rlen=9000, err=0.03, circular=True)
+    )
+    fq = tmp_path / "ont_4x_40x.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "ont_4x_40x.fa", threads=8)
+    assert res.total_bp >= 160000, f"Dropped 4x ONT replicon beside 40x ONT: total_bp={res.total_bp}"
+
+
+def test_low_het_005pct_diploid_hifi_preserved(tmp_path: Path) -> None:
+    """Low-heterozygosity (0.05%) 150 kb diploid HiFi retains both haplotypes cleanly."""
+    rng = np.random.default_rng(30307)
+    h1 = _rand_dna(rng, 150000)
+    h2 = _mutate(rng, h1, snp_rate=0.0005)
+    reads = _sample_reads(rng, [h1, h2], cov=25.0, rlen=15000, err=0.001, circular=True)
+    fq = tmp_path / "dip_005pct.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "dip_005pct.fa", threads=8)
+    assert res.total_bp >= 288000, f"Low-het 0.05% diploid lost haplotype: total_bp={res.total_bp}"
+
+
+def test_sparse_het_cluster_600kb_diploid_preserved(tmp_path: Path) -> None:
+    """600 kb diploid with a single localized 2 kb heterozygous cluster retains both haplotypes."""
+    rng = np.random.default_rng(30308)
+    h1 = _rand_dna(rng, 600000)
+    mid = _mutate(rng, h1[299000:301000], snp_rate=0.02)
+    h2 = h1[:299000] + mid + h1[301000:]
+    reads = _sample_reads(rng, [h1, h2], cov=20.0, rlen=12000, err=0.001, circular=False)
+    fq = tmp_path / "dip_600k_2k.fq"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "dip_600k_2k.fa", threads=8)
+    assert res.total_bp >= 1140000, f"600 kb sparse-het diploid collapsed second haplotype: total_bp={res.total_bp}"

@@ -312,21 +312,25 @@ static inline PhaseSummary run_bethe_potts_phasing(
             }
         }
 
-        // Scan ALL interior bins [1 .. nb-2] for a sharp spanning cliff flanked by high aligned coverage & internal clips
+        // Scan ALL bins [0 .. nb-1] for either two-sided chimeras or one-sided unspanned messy overhangs
         int worst_span = 1e9, best_flank = 0, worst_clips = 0;
-        for (int b = 1; b < nb - 1; ++b) {
+        for (int b = 0; b < nb; ++b) {
             int left_aln = 0, right_aln = 0;
             for (int k = 0; k < b; ++k) left_aln = std::max(left_aln, aln_cov[k]);
             for (int k = b + 1; k < nb; ++k) right_aln = std::max(right_aln, aln_cov[k]);
-            int fl = std::min(left_aln, right_aln);
+            int fl_two = std::min(left_aln, right_aln);
+            int fl_one = std::max(left_aln, right_aln);
             int cl = clip_cnt[b];
             if (b > 0) cl += clip_cnt[b - 1];
             if (b + 1 < nb) cl += clip_cnt[b + 1];
             int sp = span_cov[b];
-            if (fl >= 4 && cl >= 4 && sp <= 2) {
+            bool two_sided = (b > 0 && b + 1 < nb && fl_two >= 4 && cl >= 4 && sp <= 2);
+            bool one_sided = (fl_one >= 4 && cl >= 4 && sp == 0);
+            if (two_sided || one_sided) {
+                int fl_eff = two_sided ? fl_two : fl_one;
                 if (sp < worst_span || (sp == worst_span && cl > worst_clips)) {
                     worst_span = sp;
-                    best_flank = fl;
+                    best_flank = fl_eff;
                     worst_clips = cl;
                 }
             }
